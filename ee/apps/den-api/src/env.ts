@@ -12,6 +12,7 @@ const EnvSchema = z.object({
   BETTER_AUTH_URL: z.string().min(1),
   DEN_MCP_RESOURCE_URL: z.string().optional(),
   DEN_BETTER_AUTH_TRUSTED_ORIGINS: z.string().optional(),
+  DEN_WEB_APP_HOSTS: z.string().optional(),
   GITHUB_CLIENT_ID: z.string().optional(),
   GITHUB_CLIENT_SECRET: z.string().optional(),
   GITHUB_CONNECTOR_APP_ID: z.string().optional(),
@@ -22,6 +23,7 @@ const EnvSchema = z.object({
   GOOGLE_CLIENT_ID: z.string().optional(),
   GOOGLE_CLIENT_SECRET: z.string().optional(),
   EMAIL_FROM: z.string().optional(),
+  DEN_REQUIRE_EMAIL_VERIFICATION: z.string().optional(),
   RESEND_API_KEY: z.string().optional(),
   SMTP_HOST: z.string().optional(),
   SMTP_PORT: z.string().optional(),
@@ -29,11 +31,20 @@ const EnvSchema = z.object({
   SMTP_PASS: z.string().optional(),
   SMTP_SECURE: z.string().optional(),
   LOOPS_API_KEY: z.string().optional(),
+  LOOPS_MARKETING_ENABLED: z.string().optional(),
   OPENWORK_DEV_MODE: z.string().optional(),
   HOST: z.string().optional(),
   PORT: z.string().optional(),
   CORS_ORIGINS: z.string().optional(),
+  DEN_API_PUBLIC_URL: z.string().optional(),
+  DEN_DESKTOP_DEN_BASE_URL: z.string().optional(),
+  DEN_MARKETING_URL: z.string().optional(),
+  DEN_MCP_CLAIM_NAMESPACE: z.string().optional(),
+  DEN_BOOTSTRAP_ADMIN_EMAILS: z.string().optional(),
   WORKER_PROXY_PORT: z.string().optional(),
+  WORKER_PROVISIONING_RECONCILE_INTERVAL_MS: z.string().optional(),
+  WORKER_PROVISIONING_RECONCILE_STALE_MS: z.string().optional(),
+  WORKER_PROVISIONING_RECONCILE_BATCH_SIZE: z.string().optional(),
   PROVISIONER_MODE: z.enum(["stub", "render", "daytona"]).optional(),
   WORKER_URL_TEMPLATE: z.string().optional(),
   WORKER_ACTIVITY_BASE_URL: z.string().optional(),
@@ -58,6 +69,8 @@ const EnvSchema = z.object({
   VERCEL_TEAM_ID: z.string().optional(),
   VERCEL_TEAM_SLUG: z.string().optional(),
   VERCEL_DNS_DOMAIN: z.string().optional(),
+  DEN_PLAN_GATING_ENABLED: z.string().optional(),
+  SCIM_MAINTENANCE_INTERVAL_MS: z.string().optional(),
   POLAR_FEATURE_GATE_ENABLED: z.string().optional(),
   POLAR_API_BASE: z.string().optional(),
   POLAR_ACCESS_TOKEN: z.string().optional(),
@@ -123,6 +136,18 @@ const EnvSchema = z.object({
       }
     }
   }
+
+  if (value.PROVISIONER_MODE === "daytona") {
+    for (const key of ["DAYTONA_API_KEY", "DAYTONA_WORKER_PROXY_BASE_URL"] as const) {
+      if (!value[key]) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${key} is required when PROVISIONER_MODE=daytona`,
+          path: [key],
+        })
+      }
+    }
+  }
 })
 
 const parsed = EnvSchema.parse(process.env)
@@ -154,7 +179,13 @@ const betterAuthTrustedOrigins = splitCsv(parsed.DEN_BETTER_AUTH_TRUSTED_ORIGINS
 const polarFeatureGateEnabled =
   (parsed.POLAR_FEATURE_GATE_ENABLED ?? "false").toLowerCase() === "true"
 
+const planGatingEnabled =
+  (parsed.DEN_PLAN_GATING_ENABLED ?? "false").toLowerCase() === "true"
+
 const devMode = (parsed.OPENWORK_DEV_MODE ?? "0").trim() === "1"
+const requireEmailVerification = parsed.DEN_REQUIRE_EMAIL_VERIFICATION === undefined
+  ? !devMode
+  : parsed.DEN_REQUIRE_EMAIL_VERIFICATION.trim().toLowerCase() !== "false"
 const port = Number(parsed.PORT ?? "8790")
 const host = optionalString(parsed.HOST) ?? "0.0.0.0"
 
@@ -183,7 +214,14 @@ export const env = {
       ? `http://127.0.0.1:${port}/mcp`
       : undefined,
   betterAuthTrustedOrigins: betterAuthTrustedOrigins.length > 0 ? betterAuthTrustedOrigins : corsOrigins,
+  // Extra hostnames that serve the den-web frontend (and therefore expose
+  // the Den API behind the /api/den proxy path). Entries starting with "."
+  // are treated as suffix matches, e.g. ".example.com".
+  webAppHosts: splitCsv(parsed.DEN_WEB_APP_HOSTS).map((host) => host.toLowerCase()),
   devMode,
+  planGatingEnabled,
+  scimMaintenanceIntervalMs: Number(parsed.SCIM_MAINTENANCE_INTERVAL_MS ?? "300000"),
+  requireEmailVerification,
   github: {
     clientId: optionalString(parsed.GITHUB_CLIENT_ID),
     clientSecret: optionalString(parsed.GITHUB_CLIENT_SECRET),
@@ -214,12 +252,21 @@ export const env = {
   },
   loops: {
     apiKey: optionalString(parsed.LOOPS_API_KEY),
+    marketingEnabled: parsed.LOOPS_MARKETING_ENABLED?.trim() === "1",
   },
   port,
   host,
   workerProxyPort: Number(parsed.WORKER_PROXY_PORT ?? "8789"),
   corsOrigins,
-  provisionerMode: parsed.PROVISIONER_MODE ?? "daytona",
+  apiPublicUrl: optionalString(parsed.DEN_API_PUBLIC_URL),
+  desktopDenBaseUrl: optionalString(parsed.DEN_DESKTOP_DEN_BASE_URL),
+  marketingUrl: optionalString(parsed.DEN_MARKETING_URL),
+  mcpClaimNamespace: normalizeOrigin(optionalString(parsed.DEN_MCP_CLAIM_NAMESPACE) ?? parsed.BETTER_AUTH_URL),
+  bootstrapAdminEmails: splitCsv(parsed.DEN_BOOTSTRAP_ADMIN_EMAILS).map((email) => email.toLowerCase()),
+  provisionerMode: parsed.PROVISIONER_MODE ?? "stub",
+  workerProvisioningReconcileIntervalMs: Number(parsed.WORKER_PROVISIONING_RECONCILE_INTERVAL_MS ?? "60000"),
+  workerProvisioningReconcileStaleMs: Number(parsed.WORKER_PROVISIONING_RECONCILE_STALE_MS ?? "1200000"),
+  workerProvisioningReconcileBatchSize: Number(parsed.WORKER_PROVISIONING_RECONCILE_BATCH_SIZE ?? "10"),
   workerUrlTemplate: parsed.WORKER_URL_TEMPLATE,
   workerActivityBaseUrl:
     optionalString(parsed.WORKER_ACTIVITY_BASE_URL) ??
@@ -240,6 +287,7 @@ export const env = {
     apiKey: parsed.RENDER_API_KEY,
     ownerId: parsed.RENDER_OWNER_ID,
     workerRepo:
+      // TODO(ent): require RENDER_WORKER_REPO for hosted/customer Render deployments instead of using OpenWork's public repo default.
       parsed.RENDER_WORKER_REPO ?? "https://github.com/different-ai/openwork",
     workerBranch: parsed.RENDER_WORKER_BRANCH ?? "dev",
     workerRootDir:
@@ -298,7 +346,7 @@ export const env = {
       parsed.DAYTONA_SIGNED_PREVIEW_EXPIRES_SECONDS ?? "86400",
     ),
     workerProxyBaseUrl:
-      optionalString(parsed.DAYTONA_WORKER_PROXY_BASE_URL) ?? "https://workers.den.openworklabs",
+      optionalString(parsed.DAYTONA_WORKER_PROXY_BASE_URL) ?? "http://workers.local",
     sandboxNamePrefix:
       optionalString(parsed.DAYTONA_SANDBOX_NAME_PREFIX) ?? "den-daytona-worker",
     sharedVolumeName:

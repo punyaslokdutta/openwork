@@ -55,6 +55,7 @@ export const idTypesMapNameToPrefix = {
   ssoConnection: "ssc",
   ssoProvider: "ssp",
   externalIdentity: "xid",
+  scimSyncEvent: "sse",
   oauthClient: "ocl",
   oauthAccessToken: "oat",
   oauthRefreshToken: "ort",
@@ -75,6 +76,8 @@ export const idTypesMapNameToPrefix = {
   workerBundle: "wkb",
   auditEvent: "aev",
   telemetryEvent: "tev",
+  workspaceBootstrap: "wbt",
+  workspaceClaim: "wcl",
 } as const
 
 export const denTypeIdPrefixes = idTypesMapNameToPrefix

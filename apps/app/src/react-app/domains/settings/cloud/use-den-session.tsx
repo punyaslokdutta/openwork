@@ -9,12 +9,14 @@ import {
   DEFAULT_DEN_BASE_URL,
   DenApiError,
   ensureDenActiveOrganization,
+  denOriginComparisonKey,
   normalizeDenBaseUrl,
   readDenSettings,
   resolveDenBaseUrls,
   writeDenSettings,
   type DenOrgSummary,
 } from "@/app/lib/den";
+import { exchangeHandoffAndSignIn } from "@/app/lib/den-handoff";
 import {
   denSessionUpdatedEvent,
   dispatchDenSessionUpdated,
@@ -384,38 +386,34 @@ export function useDenSession({
     setStatusMessage(t("den.signing_in"));
 
     try {
-      const result = await createDenClient({ baseUrl: nextBaseUrl }).exchangeDesktopHandoff(parsed.grant);
-      if (!result.token) {
-        throw new Error(t("den.error_no_token"));
+      // When the pasted link targets the control plane we are already
+      // configured for, keep the configured apiBaseUrl. Deriving it from the
+      // link's base URL alone breaks deployments where the advertised proxy
+      // path does not match how this app actually reaches the Den API.
+      const settings = readDenSettings();
+      const targetKey = denOriginComparisonKey(nextBaseUrl);
+      const configuredApiBaseUrl =
+        denOriginComparisonKey(settings.baseUrl) === targetKey ||
+        denOriginComparisonKey(settings.apiBaseUrl ?? null) === targetKey
+          ? settings.apiBaseUrl ?? null
+          : null;
+      const exchangeClient = createDenClient({ baseUrl: nextBaseUrl, apiBaseUrl: configuredApiBaseUrl });
+      // The helper exchanges, persists (incl. the working apiBaseUrl, #1808), and
+      // dispatches the success/error session events.
+      const result = await exchangeHandoffAndSignIn(parsed.grant, {
+        baseUrl: nextBaseUrl,
+        client: exchangeClient,
+        fallbackErrorMessage: t("den.error_no_token"),
+      });
+      if (!result.ok) {
+        return false;
       }
 
       if (developerMode) {
         setBaseUrl(nextBaseUrl);
         setBaseUrlDraft(nextBaseUrl);
       }
-
-      writeDenSettings({
-        baseUrl: nextBaseUrl,
-        authToken: result.token,
-        activeOrgId: null,
-        activeOrgSlug: null,
-        activeOrgName: null,
-      });
-
-      dispatchDenSessionUpdated({
-        status: "success",
-        baseUrl: nextBaseUrl,
-        token: result.token,
-        user: result.user,
-        email: result.user?.email ?? null,
-      });
       return true;
-    } catch (error) {
-      dispatchDenSessionUpdated({
-        status: "error",
-        message: error instanceof Error ? error.message : t("den.error_signin_failed"),
-      });
-      return false;
     } finally {
       setAuthBusy(false);
     }

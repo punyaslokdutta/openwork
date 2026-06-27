@@ -2,14 +2,14 @@
 import type { CSSProperties } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePanelRef } from "react-resizable-panels";
-import { FileText, Globe, Mic2, Settings2, Zap } from "lucide-react";
+import { Columns2, FileText, Globe, Mic2, Settings2, X, Zap } from "lucide-react";
 
 import { t } from "../../../../i18n";
 import { OPENWORK_EXTENSION_CATALOG } from "../../../../app/constants";
 import { type OpenworkServerClient, type OpenworkServerStatus } from "../../../../app/lib/openwork-server";
 import { getDisplaySessionTitle } from "../../../../app/lib/session-title";
 import type { BootPhase } from "../../../../app/lib/startup-boot";
-import type { WorkspaceInfo } from "../../../../app/lib/desktop";
+import { openDesktopPath, revealDesktopItemInDir, type WorkspaceInfo } from "../../../../app/lib/desktop";
 import type {
   PendingPermission,
   PendingQuestion,
@@ -48,14 +48,17 @@ import {
 import { ShareWorkspaceModal } from "../../workspace/share-workspace-modal";
 import { StatusBar, type StatusBarProps } from "./status-bar";
 import { OwDotTicker } from "../../../shell/dot-ticker";
+import { NotificationBell } from "../../../shell/notification-center";
 import { useReactRenderWatchdog } from "../../../shell/react-render-watchdog";
 import { useShellConfig } from "../../../shell/shell-config";
 import { type SidePanelItem, useUiStateStore } from "../../../shell/ui-state-store";
 
 import { isElectronRuntime } from "../../../../app/utils";
-import { isCollectibleArtifactTarget, isLocalhostBrowserTarget, type OpenTarget } from "../artifacts/open-target";
+import { isCollectibleArtifactTarget, isLocalhostBrowserTarget, isOpenableFileTarget, type OpenTarget } from "../artifacts/open-target";
+import type { OpenTargetOptions } from "@/lib/target-provider";
 import { VoicePanel } from "../voice/voice-panel";
 import { SidePanel } from "../panel/side-panel";
+import { TerminalDock } from "../terminal/terminal-dock";
 import { useActivePanelTab, usePanelTabStore, useSessionPanelState } from "../panel/panel-tab-store";
 import { useWorkspaceShellLayout } from "../../../shell/workspace-shell-layout";
 import { useControlAction, type OpenworkControlAction } from "../../../shell/control/control-provider";
@@ -70,11 +73,18 @@ const STARTUP_SKELETON_ROWS = [
 const GLOBAL_VOICE_SIDE_PANEL_KEY = "__openwork_voice__";
 const EMPTY_TRANSCRIPT_TARGETS: OpenTarget[] = [];
 
+export type OpenSessionTab = {
+  workspaceId: string;
+  sessionId: string;
+};
+
 type StatusBarOverrides = Pick<
   StatusBarProps,
   | "loading"
   | "showSettingsButton"
   | "settingsOpen"
+  | "reloadBusy"
+  | "reloadError"
 >;
 
 export type SessionPageHistoryControls = {
@@ -139,6 +149,7 @@ export type SessionPageProps = {
   clientConnected: boolean;
   openworkServerStatus: OpenworkServerStatus;
   openworkServerClient: OpenworkServerClient | null;
+  environmentClient?: OpenworkServerClient | null;
   openworkServerToken?: string | null;
   developerMode: boolean;
   headerStatus: string;
@@ -173,6 +184,9 @@ export type SessionPageProps = {
   onAccessibleTargetsChange?: (targets: OpenTarget[]) => void;
   /** Settings content rendered inside the right pane when the settings rail icon is active. */
   settingsSlot?: React.ReactNode;
+  terminalOpen?: boolean;
+  onTerminalOpenChange?: (open: boolean) => void;
+  onSessionTabsChange?: (tabs: OpenSessionTab[]) => void;
 };
 
 function getSidebarInitialLoading(props: SessionPageSidebarProps) {
@@ -199,8 +213,32 @@ function sessionTitleForId(groups: WorkspaceSessionGroup[], id: string | null | 
   return match ? getDisplaySessionTitle(match.title) : "";
 }
 
+function sessionExistsInWorkspace(groups: WorkspaceSessionGroup[], workspaceId: string, sessionId: string | null | undefined) {
+  if (!sessionId) return false;
+  return groups.some((group) => (
+    group.workspace.id === workspaceId && group.sessions.some((session) => session.id === sessionId)
+  ));
+}
+
 function isTrackableAccessibleTarget(target: OpenTarget) {
-  return isCollectibleArtifactTarget(target) || isLocalhostBrowserTarget(target);
+  return isOpenableFileTarget(target) || isLocalhostBrowserTarget(target);
+}
+
+function absoluteWorkspacePath(root: string | null | undefined, value: string) {
+  const target = value.trim();
+  if (!target) return "";
+  if (/^file:\/\//i.test(target)) {
+    try {
+      const pathname = new URL(target).pathname;
+      return /^\/[a-zA-Z]:/.test(pathname) ? pathname.slice(1) : pathname;
+    } catch {
+      return target.replace(/^file:\/\//i, "");
+    }
+  }
+  if (target.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(target)) return target;
+  const cleanRoot = root?.trim().replace(/[/\\]+$/, "") ?? "";
+  const cleanTarget = target.replace(/^[.][\\/]/, "");
+  return cleanRoot ? `${cleanRoot}/${cleanTarget}` : cleanTarget;
 }
 
 function hiddenAccessibleTargetsStorageKey(workspaceId: string | null | undefined, sessionId: string | null | undefined) {
@@ -299,6 +337,8 @@ export function SessionPage(props: SessionPageProps) {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [sessionActionId, setSessionActionId] = useState<string | null>(null);
+  const [sessionTabs, setSessionTabs] = useState<OpenSessionTab[]>([]);
+  const [splitSessionId, setSplitSessionId] = useState<string | null>(null);
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [createGroupLabel, setCreateGroupLabel] = useState("");
   const [createGroupWorkspaceId, setCreateGroupWorkspaceId] = useState<string | null>(null);
@@ -367,7 +407,22 @@ export function SessionPage(props: SessionPageProps) {
     if (/^wss?:\/\//i.test(target.value)) return target.value.replace(/^ws:/i, "http:").replace(/^wss:/i, "https:");
     return target.value;
   }, []);
-  const openTarget = useCallback((target: OpenTarget, options?: { auto?: boolean }) => {
+  const downloadOpenTarget = useCallback(async (target: OpenTarget) => {
+    if (target.kind !== "file" || !props.openworkServerClient || !props.runtimeWorkspaceId) {
+      return;
+    }
+
+    const result = await props.openworkServerClient.downloadWorkspaceFile(props.runtimeWorkspaceId, target.value);
+    const url = URL.createObjectURL(new Blob([result.data], { type: result.contentType ?? "application/octet-stream" }));
+    const anchor = document.createElement("a");
+
+    anchor.href = url;
+    anchor.download = target.name;
+    anchor.click();
+
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, [props.openworkServerClient, props.runtimeWorkspaceId]);
+  const openTarget = useCallback((target: OpenTarget, options?: OpenTargetOptions, sourceSessionId?: string) => {
     if (target.kind === "url" || target.preview === "browser") {
       const url = browserUrlForTarget(target);
       if (isElectronRuntime()) {
@@ -378,9 +433,39 @@ export function SessionPage(props: SessionPageProps) {
       }
       return;
     }
-    if (!props.selectedSessionId || !isCollectibleArtifactTarget(target)) return;
+    if (options?.external && target.kind === "file" && props.selectedWorkspaceDisplay.workspaceType !== "remote") {
+      const path = absoluteWorkspacePath(props.selectedWorkspaceRoot, target.value);
+      if (path && isElectronRuntime()) {
+        void (async () => {
+          try {
+            if (options.reveal) {
+              await revealDesktopItemInDir(path);
+            } else {
+              await openDesktopPath(path);
+            }
+          } catch {
+            await revealDesktopItemInDir(path).catch(() => undefined);
+          }
+        })();
+      }
+      return;
+    }
+
+    if (!isCollectibleArtifactTarget(target)) {
+      if (isOpenableFileTarget(target)) {
+        if (props.selectedWorkspaceDisplay.workspaceType === "remote") {
+          void downloadOpenTarget(target).catch(() => undefined);
+        } else if (isElectronRuntime()) {
+          void openDesktopPath(absoluteWorkspacePath(props.selectedWorkspaceRoot, target.value)).catch(() => undefined);
+        }
+      }
+      return;
+    }
+
+    const sessionId = sourceSessionId ?? props.selectedSessionId;
+    if (!sessionId) return;
     if (options?.auto && activePanelTab?.id === target.id) return;
-    openTab(props.selectedSessionId, {
+    openTab(sessionId, {
       id: target.id,
       type: "artifact",
       label: target.name,
@@ -388,7 +473,7 @@ export function SessionPage(props: SessionPageProps) {
     });
     preserveSidePanelOnPanelOpenRef.current = true;
     setCurrentSidePanel("panel");
-  }, [activePanelTab?.id, browserUrlForTarget, openTab, props.selectedSessionId, setCurrentSidePanel]);
+  }, [activePanelTab?.id, browserUrlForTarget, downloadOpenTarget, openTab, props.selectedSessionId, props.selectedWorkspaceDisplay.workspaceType, props.selectedWorkspaceRoot, setCurrentSidePanel]);
   const closeRightPane = useCallback(() => {
     setCurrentSidePanel(null);
   }, [setCurrentSidePanel]);
@@ -429,6 +514,24 @@ export function SessionPage(props: SessionPageProps) {
     },
   }), [setCurrentSidePanel]);
   useControlAction(openBrowserUrlControlAction);
+  const setBrowserProxyControlAction = useMemo<OpenworkControlAction>(() => ({
+    id: "browser.set_proxy",
+    label: "Set built-in browser proxy",
+    description: "Route all built-in browser traffic through an HTTP/SOCKS proxy (e.g. to browse from another location). Applies to every built-in browser tab until cleared. Pass an empty proxy to restore system network settings.",
+    sideEffect: "mutation",
+    args: [
+      { name: "proxy", type: "string", description: "Proxy URL like http://user:pass@host:8080 or socks5://host:1080, env:NAME to use the OPENWORK_BROWSER_PROXY_NAME environment variable, or empty to clear." },
+    ],
+    previewArgs: { proxy: "env:DE" },
+    disabled: !isElectronRuntime(),
+    execute: async (args) => {
+      const proxy = controlStringArg(args, "proxy") || "";
+      const setProxy = window.__OPENWORK_ELECTRON__?.browser?.setProxy;
+      if (!setProxy) return { ok: false, error: "Built-in browser is not available." };
+      return setProxy(proxy);
+    },
+  }), []);
+  useControlAction(setBrowserProxyControlAction);
   const openArtifactRailPane = useCallback(() => {
     if (!hasArtifactTargets || !props.selectedSessionId) return;
     const activeTab = sessionPanelState.tabs.find((tab) => tab.id === sessionPanelState.activeTabId);
@@ -546,6 +649,31 @@ export function SessionPage(props: SessionPageProps) {
     () => sessionTitleForId(props.sidebar.workspaceSessionGroups, props.selectedSessionId),
     [props.selectedSessionId, props.sidebar.workspaceSessionGroups],
   );
+  useEffect(() => {
+    setSessionTabs((current) => {
+      const currentWorkspaceTabs = current.filter((tab) => tab.workspaceId === props.selectedWorkspaceId);
+      const next = props.selectedSessionId && !currentWorkspaceTabs.some((tab) => tab.sessionId === props.selectedSessionId)
+        ? [...currentWorkspaceTabs, { workspaceId: props.selectedWorkspaceId, sessionId: props.selectedSessionId }]
+        : currentWorkspaceTabs;
+      return next.filter((tab) => (
+        tab.sessionId === props.selectedSessionId ||
+        sessionExistsInWorkspace(props.sidebar.workspaceSessionGroups, tab.workspaceId, tab.sessionId)
+      ));
+    });
+  }, [props.selectedSessionId, props.selectedWorkspaceId, props.sidebar.workspaceSessionGroups]);
+  useEffect(() => {
+    props.onSessionTabsChange?.(sessionTabs);
+  }, [sessionTabs, props.onSessionTabsChange]);
+  useEffect(() => {
+    if (!splitSessionId) return;
+    if (splitSessionId === props.selectedSessionId) {
+      setSplitSessionId(null);
+      return;
+    }
+    if (!sessionExistsInWorkspace(props.sidebar.workspaceSessionGroups, props.selectedWorkspaceId, splitSessionId)) {
+      setSplitSessionId(null);
+    }
+  }, [props.selectedSessionId, props.selectedWorkspaceId, props.sidebar.workspaceSessionGroups, splitSessionId]);
   const sessionActionTitle = useMemo(
     () => sessionTitleForId(props.sidebar.workspaceSessionGroups, sessionActionId),
     [props.sidebar.workspaceSessionGroups, sessionActionId],
@@ -606,6 +734,29 @@ export function SessionPage(props: SessionPageProps) {
       reactSessionToken &&
       props.surface,
   );
+  const canRenderSplitSurface = Boolean(canRenderReactSurface && splitSessionId && splitSessionId !== props.selectedSessionId);
+
+  const openSessionTab = useCallback((workspaceId: string, sessionId: string) => {
+    setSessionTabs((current) => {
+      const next = current.filter((tab) => tab.workspaceId === workspaceId);
+      if (next.some((tab) => tab.sessionId === sessionId)) return next;
+      return [...next, { workspaceId, sessionId }];
+    });
+    props.sidebar.onOpenSession(workspaceId, sessionId);
+  }, [props.sidebar]);
+
+  const closeSessionTab = useCallback((sessionId: string) => {
+    setSessionTabs((current) => current.filter((tab) => tab.sessionId !== sessionId));
+    setSplitSessionId((current) => current === sessionId ? null : current);
+    if (sessionId !== props.selectedSessionId) return;
+
+    const nextTab = sessionTabs.find((tab) => tab.sessionId !== sessionId && tab.workspaceId === props.selectedWorkspaceId);
+    if (nextTab) {
+      props.sidebar.onOpenSession(nextTab.workspaceId, nextTab.sessionId);
+      return;
+    }
+    props.sidebar.onSelectWorkspace(props.selectedWorkspaceId);
+  }, [props.selectedSessionId, props.selectedWorkspaceId, props.sidebar, sessionTabs]);
 
   useEffect(() => {
     if (!showSessionLoadingState) {
@@ -683,7 +834,7 @@ export function SessionPage(props: SessionPageProps) {
           workspaceConnectionStateById={props.sidebar.workspaceConnectionStateById}
           newTaskDisabled={props.sidebar.newTaskDisabled}
           onSelectWorkspace={props.sidebar.onSelectWorkspace}
-          onOpenSession={props.sidebar.onOpenSession}
+          onOpenSession={openSessionTab}
           onPrefetchSession={props.sidebar.onPrefetchSession}
           onCreateTaskInWorkspace={props.sidebar.onCreateTaskInWorkspace}
           onOpenRenameSession={props.onRenameSession ? openRenameModal : undefined}
@@ -744,6 +895,7 @@ export function SessionPage(props: SessionPageProps) {
 
             <div className="flex items-center gap-1.5 text-gray-10 mac:titlebar-no-drag">
               {/* Revert/redo moved to per-message actions */}
+              <NotificationBell />
               {props.developerMode ? (
                 <Button
                   variant="ghost"
@@ -762,8 +914,9 @@ export function SessionPage(props: SessionPageProps) {
             </div>
           </header>
 
-          <div className="flex min-h-0 flex-1 overflow-hidden">
-            <div className="relative min-w-0 flex-1 overflow-hidden bg-dls-surface mac:bg-dls-surface/85 mac:backdrop-blur-2xl mac:backdrop-saturate-150">
+          <ResizablePanelGroup orientation="vertical" className="min-h-0 flex-1 overflow-hidden">
+            <ResizablePanel minSize="180px" className="min-h-0">
+            <div className="relative h-full min-w-0 overflow-hidden bg-dls-surface mac:bg-dls-surface/85 mac:backdrop-blur-2xl mac:backdrop-saturate-150">
               {showStartupSkeleton ? (
                 <div className="px-6 py-14" role="status" aria-live="polite">
                   <div className="mx-auto max-w-2xl space-y-6">
@@ -808,29 +961,100 @@ export function SessionPage(props: SessionPageProps) {
               ) : null}
 
               {!showDelayedSessionLoadingState && canRenderReactSurface ? (
-                <SessionSurface
-                  // Spread `surface` first so the explicit per-workspace
-                  // routing props below CAN'T be silently overridden by
-                  // anything that leaks into `surface`. SessionSurface's
-                  // server target (client/workspaceId/sessionId/opencodeBaseUrl/openworkToken)
-                  // must come from the resolved workspace endpoint passed by
-                  // SessionRoute, not from anything in `surface`.
-                  {...props.surface!}
-                  client={props.openworkServerClient!}
-                  workspaceId={props.runtimeWorkspaceId!}
-                  sessionId={props.selectedSessionId!}
-                  opencodeBaseUrl={reactSessionBaseUrl}
-                  openworkToken={reactSessionToken}
-                  todos={props.todos}
-                  activePermission={props.activePermission}
-                  permissionReplyBusy={props.permissionReplyBusy}
-                  respondPermission={props.respondPermission}
-                  activeQuestion={props.activeQuestion}
-                  questionReplyBusy={props.questionReplyBusy}
-                  respondQuestion={props.respondQuestion}
-                  safeStringify={props.safeStringify}
-                  onOpenTarget={openTarget}
-                />
+                <div className="flex h-full min-h-0 flex-col">
+                  {sessionTabs.length > 0 ? (
+                    <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-background/80 px-2 mac:backdrop-blur-xl">
+                      {sessionTabs.map((tab) => {
+                        const title = sessionTitleForId(props.sidebar.workspaceSessionGroups, tab.sessionId) || t("session.default_title");
+                        const active = tab.sessionId === props.selectedSessionId;
+                        const split = tab.sessionId === splitSessionId;
+                        return (
+                          <div
+                            key={tab.sessionId}
+                            className={cn(
+                              "group flex max-w-56 shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-xs transition-colors",
+                              active
+                                ? "border-border bg-dls-surface text-dls-text shadow-sm"
+                                : "border-transparent text-dls-secondary hover:bg-dls-hover hover:text-dls-text",
+                              split && "border-primary/30 bg-primary/10 text-primary",
+                            )}
+                          >
+                            <button
+                              type="button"
+                              className="min-w-0 flex-1 truncate text-left"
+                              onClick={() => props.sidebar.onOpenSession(tab.workspaceId, tab.sessionId)}
+                              title={title}
+                            >
+                              {title}
+                            </button>
+                            <button
+                              type="button"
+                              className="rounded p-0.5 text-dls-secondary hover:bg-dls-hover hover:text-dls-text disabled:pointer-events-none disabled:opacity-40"
+                              onClick={() => setSplitSessionId(split ? null : tab.sessionId)}
+                              disabled={active}
+                              title={split ? "Close split" : "Open in split view"}
+                              aria-label={split ? "Close split" : "Open in split view"}
+                            >
+                              <Columns2 size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="rounded p-0.5 text-dls-secondary opacity-80 hover:bg-dls-hover hover:text-dls-text group-hover:opacity-100"
+                              onClick={() => closeSessionTab(tab.sessionId)}
+                              title="Close tab"
+                              aria-label="Close tab"
+                            >
+                              <X size={13} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                  <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+                    <div className={cn("min-h-0 min-w-0 flex-1", canRenderSplitSurface && "lg:border-r lg:border-border")}>
+                      <SessionSurface
+                        // Spread `surface` first so the explicit per-workspace
+                        // routing props below CAN'T be silently overridden by
+                        // anything that leaks into `surface`. SessionSurface's
+                        // server target (client/workspaceId/sessionId/opencodeBaseUrl/openworkToken)
+                        // must come from the resolved workspace endpoint passed by
+                        // SessionRoute, not from anything in `surface`.
+                        {...props.surface!}
+                        client={props.openworkServerClient!}
+                        environmentClient={props.environmentClient}
+                        workspaceId={props.runtimeWorkspaceId!}
+                        sessionId={props.selectedSessionId!}
+                        opencodeBaseUrl={reactSessionBaseUrl}
+                        openworkToken={reactSessionToken}
+                        todos={props.todos}
+                        activePermission={props.activePermission}
+                        permissionReplyBusy={props.permissionReplyBusy}
+                        respondPermission={props.respondPermission}
+                        activeQuestion={props.activeQuestion}
+                        questionReplyBusy={props.questionReplyBusy}
+                        respondQuestion={props.respondQuestion}
+                        safeStringify={props.safeStringify}
+                        onOpenTarget={openTarget}
+                      />
+                    </div>
+                    {canRenderSplitSurface ? (
+                      <div className="min-h-0 min-w-0 flex-1 border-t border-border lg:border-t-0">
+                        <SessionSurface
+                          {...props.surface!}
+                          client={props.openworkServerClient!}
+                          environmentClient={props.environmentClient}
+                          workspaceId={props.runtimeWorkspaceId!}
+                          sessionId={splitSessionId!}
+                          opencodeBaseUrl={reactSessionBaseUrl}
+                          openworkToken={reactSessionToken}
+                          todos={[]}
+                          onOpenTarget={openTarget}
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
               ) : null}
 
               {!showDelayedSessionLoadingState && !canRenderReactSurface && !showStartupSkeleton ? (
@@ -985,7 +1209,20 @@ export function SessionPage(props: SessionPageProps) {
                 </div>
               ) : null}
             </div>
-          </div>
+            </ResizablePanel>
+            {props.terminalOpen ? (
+              <>
+                <ResizableHandle withHandle />
+                <ResizablePanel defaultSize="280px" minSize="160px" maxSize="55%" className="min-h-0">
+                  <TerminalDock
+                    workspaceRoot={props.selectedWorkspaceRoot}
+                    isRemoteWorkspace={props.selectedWorkspaceDisplay.workspaceType === "remote"}
+                    onClose={() => props.onTerminalOpenChange?.(false)}
+                  />
+                </ResizablePanel>
+              </>
+            ) : null}
+          </ResizablePanelGroup>
 
           {shellConfig.statusBar ? (
             <StatusBar
@@ -999,6 +1236,8 @@ export function SessionPage(props: SessionPageProps) {
               mcpConnectedCount={props.mcpConnectedCount}
               loading={props.statusBar?.loading ?? false}
               showSettingsButton={props.statusBar?.showSettingsButton}
+              reloadBusy={props.statusBar?.reloadBusy}
+              reloadError={props.statusBar?.reloadError}
             />
           ) : null}
               </main>
@@ -1020,6 +1259,7 @@ export function SessionPage(props: SessionPageProps) {
                   ) : activeSidePanel === "voice" ? (
                     <VoicePanel
                       client={props.openworkServerClient}
+                      workspaceId={props.runtimeWorkspaceId}
                       sessionId={props.selectedSessionId}
                       onClose={closeRightPane}
                     />

@@ -11,6 +11,7 @@ import {
   landingDemoFlows,
   landingDemoFlowTimes
 } from "./landing-demo-flows";
+import { LandingFaq } from "./landing-faq";
 import { LandingSharePackageCard } from "./landing-share-package-card";
 import { SiteFooter } from "./site-footer";
 import { SiteNav } from "./site-nav";
@@ -29,7 +30,6 @@ const externalLinkProps = (href: string) =>
     : {};
 
 const CLOUD_SIGNUP_URL = "https://app.openworklabs.com?mode=sign-up";
-
 export function LandingHome(props: Props) {
   const [activeDemoId, setActiveDemoId] = useState(defaultLandingDemoFlowId);
   const [activeUseCase, setActiveUseCase] = useState(0);
@@ -112,7 +112,7 @@ export function LandingHome(props: Props) {
                   </span>
                 </div>
               </div>
-
+ 
             </div>
           </section>
 
@@ -414,6 +414,8 @@ export function LandingHome(props: Props) {
               </div>
             </div>
           </section>
+
+          <LandingFaq />
 
           <SiteFooter />
         </div>

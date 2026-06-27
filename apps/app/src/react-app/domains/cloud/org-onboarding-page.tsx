@@ -6,7 +6,9 @@ import {
   ArrowRight,
   ArrowUpRightIcon,
   Check,
+  CheckCircle2,
   CircleAlert,
+  Sparkles,
 } from "lucide-react";
 import {
   BuildingOffice2Icon,
@@ -25,6 +27,7 @@ import {
   type DenOrgSummary,
   type DenWorkerSummary,
 } from "@/app/lib/den";
+import { getDesktopBootstrapConfig } from "@/app/lib/desktop";
 import { usePlatform } from "../../kernel/platform";
 import { useBootState } from "../../shell/boot-state";
 import { resolveModelDisplayName, resolveProviderDisplayName } from "@/app/utils";
@@ -87,6 +90,98 @@ function useDenClient() {
   };
 }
 
+/**
+ * When an agent-first install prepared this desktop, read the non-secret
+ * prepared summary (org + first skill) so the onboarding payoff can greet the
+ * user with "Setup complete" instead of a generic resource list.
+ */
+type PreparedBootstrapSummary = {
+  orgName: string;
+  skillTitle: string;
+  claimLinks: Array<{ id: string; role: string; url: string; expiresAt: string }>;
+};
+
+function usePreparedBootstrap() {
+  const [prepared, setPrepared] = useState<PreparedBootstrapSummary | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void getDesktopBootstrapConfig()
+      .then((config) => {
+        if (cancelled) return;
+        if (config.prepared?.skillTitle) {
+          setPrepared({
+            orgName: config.prepared.orgName || "Your workspace",
+            skillTitle: config.prepared.skillTitle,
+            claimLinks: config.claimLinks ?? [],
+          });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  return prepared;
+}
+
+function PreparedWorkspacePage({ prepared }: { prepared: PreparedBootstrapSummary }) {
+  const platform = usePlatform();
+  const ownerClaim = prepared.claimLinks.find((link) => link.role === "owner") ?? prepared.claimLinks[0] ?? null;
+
+  return (
+    <Page>
+      <PageBackground />
+      <PageTitlebarRegion />
+      <PageContainer>
+        <PageHeader>
+          <div
+            data-openwork-prepared="true"
+            data-openwork-provisional="true"
+            className="mx-auto flex w-fit items-center gap-2 rounded-full border border-green-6/30 bg-green-2/30 px-3 py-1 text-xs font-semibold text-green-11"
+          >
+            <CheckCircle2 className="size-3.5" />
+            Setup complete — OpenWork prepared this workspace
+          </div>
+          <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-dls-border bg-dls-hover">
+            <BuildingOffice2Icon className="size-7 text-foreground" />
+          </div>
+          <PageTitle>{prepared.orgName}</PageTitle>
+          <div
+            data-openwork-prepared-skill={prepared.skillTitle}
+            className="mx-auto flex w-fit items-center gap-2 rounded-xl border border-border bg-dls-hover px-3 py-2 text-sm text-foreground"
+          >
+            <Sparkles className="size-4 text-foreground/60" />
+            First skill ready:
+            <span className="font-semibold">{prepared.skillTitle}</span>
+          </div>
+          <PageDescription>
+            This workspace was created without an email account. Claim it when you are ready to attach a human owner.
+          </PageDescription>
+        </PageHeader>
+
+        <PageContent>
+          <Empty className="h-fit flex-none">
+            <EmptyHeader>
+              <EmptyTitle>Claim this workspace</EmptyTitle>
+              <EmptyDescription>
+                The setup agent finished the local app and starter skill. A verified human can claim ownership using the local claim link.
+              </EmptyDescription>
+            </EmptyHeader>
+            {ownerClaim ? (
+              <EmptyContent>
+                <Button onClick={() => platform.openLink(ownerClaim.url)}>
+                  Claim ownership
+                  <ArrowUpRightIcon data-icon="inline-end" />
+                </Button>
+              </EmptyContent>
+            ) : null}
+          </Empty>
+        </PageContent>
+      </PageContainer>
+    </Page>
+  );
+}
+
 function markProvidersSeen(providers: DenOrgLlmProvider[]) {
   if (providers.length === 0) return;
 
@@ -110,6 +205,7 @@ export function OrgOnboardingPage() {
   const navigate = useNavigate();
   const { authToken, denClient, orgId, settings } = useDenClient();
   const { markRouteReady } = useBootState();
+  const prepared = usePreparedBootstrap();
   const [hasSelectedOrganization, setHasSelectedOrganization] = useState(false);
   
   useEffect(() => {
@@ -124,10 +220,10 @@ export function OrgOnboardingPage() {
   }, [markRouteReady]);
 
   useEffect(() => {
-    if (!authToken) {
+    if (!authToken && !prepared) {
       navigate("/session", { replace: true });
     }
-  }, [authToken, navigate]);
+  }, [authToken, navigate, prepared]);
 
   const { data, error, isPending } = useQuery({
     queryKey: ["den-org-onboarding", settings.baseUrl, settings.apiBaseUrl, "orgs"],
@@ -136,7 +232,7 @@ export function OrgOnboardingPage() {
   });
 
   if (!authToken) {
-    return null;
+    return prepared ? <PreparedWorkspacePage prepared={prepared} /> : null;
   }
 
   if (isPending) {
@@ -206,6 +302,8 @@ export function ResourceSelectionPage() {
   const platform = usePlatform();
   const { markRouteReady } = useBootState();
   const { authToken, denClient, orgId, orgName, settings } = useDenClient();
+
+  const prepared = usePreparedBootstrap();
 
   const [selectedDefault, setSelectedDefault] = useState<{
     providerId: string;
@@ -285,12 +383,31 @@ export function ResourceSelectionPage() {
       <PageContainer>
         {/* Header */}
         <PageHeader>
+          {prepared ? (
+            <div
+              data-openwork-prepared="true"
+              className="mx-auto flex w-fit items-center gap-2 rounded-full border border-green-6/30 bg-green-2/30 px-3 py-1 text-xs font-semibold text-green-11"
+            >
+              <CheckCircle2 className="size-3.5" />
+              Setup complete — OpenWork prepared this workspace
+            </div>
+          ) : null}
           <div className="mx-auto flex size-14 items-center justify-center rounded-2xl border border-dls-border bg-dls-hover">
             <BuildingOffice2Icon className="size-7 text-foreground" />
           </div>
           <PageTitle>
             {orgName || "Your organization"}
           </PageTitle>
+          {prepared ? (
+            <div
+              data-openwork-prepared-skill={prepared.skillTitle}
+              className="mx-auto flex w-fit items-center gap-2 rounded-xl border border-border bg-dls-hover px-3 py-2 text-sm text-foreground"
+            >
+              <Sparkles className="size-4 text-foreground/60" />
+              First skill ready:
+              <span className="font-semibold">{prepared.skillTitle}</span>
+            </div>
+          ) : null}
           {loading ? (
             null
           ) : error ? (

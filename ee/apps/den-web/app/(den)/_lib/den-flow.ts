@@ -71,7 +71,19 @@ export type AuthUser = {
   id: string;
   email: string;
   name: string | null;
+  authProviders: string[];
 };
+
+export class ReauthRequiredError extends Error {
+  readonly error = "reauth";
+  readonly reason: string | null;
+
+  constructor(message: string, reason: string | null) {
+    super(message);
+    this.name = "ReauthRequiredError";
+    this.reason = reason;
+  }
+}
 
 export type WorkerLaunch = {
   workerId: string;
@@ -164,11 +176,12 @@ export const LAST_WORKER_STORAGE_KEY = "openwork:web:last-worker";
 export const PENDING_SOCIAL_SIGNUP_STORAGE_KEY = "openwork:web:pending-social-signup";
 export const AUTH_TOKEN_STORAGE_KEY = "openwork:web:auth-token";
 export const ONBOARDING_INTENT_STORAGE_KEY = "openwork:web:onboarding-intent";
+export const PENDING_AUTH_INTENT_STORAGE_KEY = "openwork:web:pending-auth-intent";
 export const WORKER_STATUS_POLL_MS = DEN_WORKER_POLL_INTERVAL_MS;
 export const DEFAULT_AUTH_NAME = "OpenWork User";
 export const DEFAULT_WORKER_NAME = "My Worker";
-export const OPENWORK_APP_CONNECT_BASE_URL = (process.env.NEXT_PUBLIC_OPENWORK_APP_CONNECT_URL ?? "").trim();
-export const OPENWORK_AUTH_CALLBACK_BASE_URL = (process.env.NEXT_PUBLIC_OPENWORK_AUTH_CALLBACK_URL ?? "").trim();
+
+export type AuthIntent = "models";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -231,6 +244,10 @@ export function normalizeAuthModeParam(value: string | null | undefined): AuthMo
   return value === "sign-in" || value === "sign-up" ? value : null;
 }
 
+export function normalizeAuthIntentParam(value: string | null | undefined): AuthIntent | null {
+  return value === "models" ? value : null;
+}
+
 export function getSocialProviderLabel(provider: SocialAuthProvider): string {
   return provider === "github" ? "GitHub" : "Google";
 }
@@ -253,13 +270,16 @@ export function deriveOnboardingWorkerName(user: AuthUser): string {
   return normalizeWorkerName(`${owner}${suffix}`);
 }
 
-export function getSocialCallbackUrl(): string {
+export function getSocialCallbackUrl(authCallbackBaseUrl = ""): string {
   try {
-    const origin = typeof window !== "undefined" ? window.location.origin : OPENWORK_AUTH_CALLBACK_BASE_URL || "https://app.openworklabs.com";
+    const origin = authCallbackBaseUrl || (typeof window !== "undefined" ? window.location.origin : "");
+    if (!origin) {
+      return "/";
+    }
     const callbackUrl = new URL("/", origin);
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
-      for (const key of ["mode", "desktopAuth", "desktopScheme", "invite"]) {
+      for (const key of ["mode", "desktopAuth", "desktopScheme", "invite", "intent"]) {
         const value = params.get(key)?.trim() ?? "";
         if (value) {
           callbackUrl.searchParams.set(key, value);
@@ -268,7 +288,14 @@ export function getSocialCallbackUrl(): string {
     }
     return callbackUrl.toString();
   } catch {
-    return "https://app.openworklabs.com/";
+    if (authCallbackBaseUrl) {
+      try {
+        return new URL("/", authCallbackBaseUrl).toString();
+      } catch {
+        // Fall through to the hosted default when the configured URL is invalid.
+      }
+    }
+    return typeof window !== "undefined" ? `${window.location.origin}/` : "/";
   }
 }
 
@@ -428,6 +455,25 @@ export function getOrgPaymentRequiredError(payload: unknown): OrgPaymentRequired
   };
 }
 
+export function getReauthRequiredError(payload: unknown, response: Response): ReauthRequiredError | null {
+  if (response.status !== 403 || !isRecord(payload) || payload.error !== "reauth") {
+    return null;
+  }
+
+  return new ReauthRequiredError(
+    getErrorMessage(payload, "Sign in again before continuing."),
+    typeof payload.reason === "string" ? payload.reason : null,
+  );
+}
+
+export function getRequestError(payload: unknown, response: Response, fallback: string) {
+  return getReauthRequiredError(payload, response) ?? new Error(getErrorMessage(payload, fallback));
+}
+
+export function isReauthRequiredError(error: unknown): error is ReauthRequiredError {
+  return error instanceof ReauthRequiredError;
+}
+
 export function getUser(payload: unknown): AuthUser | null {
   if (!isRecord(payload) || !isRecord(payload.user)) {
     return null;
@@ -441,7 +487,10 @@ export function getUser(payload: unknown): AuthUser | null {
   return {
     id: user.id,
     email: user.email,
-    name: typeof user.name === "string" ? user.name : null
+    name: typeof user.name === "string" ? user.name : null,
+    authProviders: Array.isArray(user.authProviders)
+      ? user.authProviders.filter((provider): provider is string => typeof provider === "string")
+      : []
   };
 }
 

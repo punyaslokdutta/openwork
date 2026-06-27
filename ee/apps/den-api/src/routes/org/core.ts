@@ -1,14 +1,18 @@
 import { eq } from "@openwork-ee/den-db/drizzle"
-import { OrganizationTable, SsoConnectionTable } from "@openwork-ee/den-db/schema"
+import { OrganizationTable, ScimProviderTable, SsoConnectionTable } from "@openwork-ee/den-db/schema"
 import { normalizeDenTypeId, type DenTypeId } from "@openwork-ee/utils/typeid"
 import type { Hono } from "hono"
 import { describeRoute } from "hono-openapi"
 import { z } from "zod"
 import { auth } from "../../auth.js"
 import { db } from "../../db.js"
+import { checkEntitlement, getOrganizationEntitlements, parseOrganizationPlan } from "../../entitlements.js"
 import { env } from "../../env.js"
-import { jsonValidator, queryValidator, requireUserMiddleware, resolveMemberTeamsMiddleware, resolveOrganizationContextMiddleware } from "../../middleware/index.js"
-import { denTypeIdSchema, forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
+import { findEnterpriseAuthRequirementForEmail } from "../../enterprise-auth-requirement.js"
+import { authenticatedRoute, jsonValidator, orgMemberRoute, orgRoleRoute, publicRoute, queryValidator, resolveMemberTeamsMiddleware } from "../../middleware/index.js"
+import { denTypeIdSchema, enterprisePlanRequiredSchema, forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
+import { validateInvitationAcceptVerification } from "../../organization-join-verification.js"
+import { normalizeOrganizationMetadata } from "../../organization-limits.js"
 import {
   acceptInvitationForUser,
   createOrganizationForUser,
@@ -31,7 +35,9 @@ const updateOrganizationSchema = z.object({
   allowedEmailDomains: z.array(z.string().trim().min(1).max(255)).max(100).nullable().optional(),
   allowedDesktopVersions: z.array(z.string().trim().min(1).max(32)).max(200).nullable().optional(),
   requireSso: z.boolean().optional(),
-}).refine((value) => value.name !== undefined || value.allowedEmailDomains !== undefined || value.allowedDesktopVersions !== undefined || value.requireSso !== undefined, {
+  brandLogoUrl: z.string().url().max(2048).nullable().optional(),
+  brandAccentColor: z.string().trim().min(1).max(32).nullable().optional(),
+}).refine((value) => value.name !== undefined || value.allowedEmailDomains !== undefined || value.allowedDesktopVersions !== undefined || value.requireSso !== undefined || value.brandLogoUrl !== undefined || value.brandAccentColor !== undefined, {
   message: "Provide at least one organization field to update.",
 })
 
@@ -148,7 +154,7 @@ export function registerOrgCoreRoutes<T extends { Variables: OrgRouteVariables }
         403: jsonResponse("API keys cannot create organizations.", forbiddenSchema),
       },
     }),
-    requireUserMiddleware,
+    authenticatedRoute(),
     jsonValidator(createOrganizationSchema),
     async (c) => {
     if (c.get("apiKey")) {
@@ -190,6 +196,7 @@ export function registerOrgCoreRoutes<T extends { Variables: OrgRouteVariables }
         404: jsonResponse("The invitation could not be found.", notFoundSchema),
       },
     }),
+    publicRoute,
     queryValidator(invitationPreviewQuerySchema),
     async (c) => {
     const query = c.req.valid("query")
@@ -213,12 +220,12 @@ export function registerOrgCoreRoutes<T extends { Variables: OrgRouteVariables }
         200: jsonResponse("Invitation accepted successfully.", invitationAcceptedResponseSchema),
         400: jsonResponse("The invitation acceptance request body was invalid.", invalidRequestSchema),
         401: jsonResponse("The caller must be signed in to accept an invitation.", unauthorizedSchema),
-        403: jsonResponse("API keys cannot accept organization invitations.", forbiddenSchema),
+        403: jsonResponse("API keys cannot accept invitations, or the account email is unverified.", forbiddenSchema),
         409: jsonResponse("The current account email is not allowed to join this organization.", accountEmailDomainNotAllowedSchema),
         404: jsonResponse("The invitation could not be found.", notFoundSchema),
       },
     }),
-    requireUserMiddleware,
+    authenticatedRoute(),
     jsonValidator(acceptInvitationSchema),
     async (c) => {
     if (c.get("apiKey")) {
@@ -234,6 +241,11 @@ export function registerOrgCoreRoutes<T extends { Variables: OrgRouteVariables }
 
     if (!email) {
       return c.json({ error: "user_email_required" }, 400)
+    }
+
+    const verification = validateInvitationAcceptVerification({ emailVerified: user.emailVerified })
+    if (!verification.ok) {
+      return c.json({ error: verification.error, message: verification.message }, 403)
     }
 
     let accepted
@@ -286,12 +298,12 @@ export function registerOrgCoreRoutes<T extends { Variables: OrgRouteVariables }
         200: jsonResponse("Organization updated successfully.", organizationResponseSchema),
         400: jsonResponse("The organization update request body was invalid or contained malformed email domains.", invalidEmailDomainSchema),
         401: jsonResponse("The caller must be signed in to update an organization.", unauthorizedSchema),
+        402: jsonResponse("Enabling enforced SSO or desktop version controls requires an Enterprise plan.", enterprisePlanRequiredSchema),
         403: jsonResponse("Only workspace owners can update the organization.", forbiddenSchema),
         404: jsonResponse("The organization could not be found.", notFoundSchema),
       },
     }),
-    requireUserMiddleware,
-    resolveOrganizationContextMiddleware,
+    orgRoleRoute(["owner"]),
     jsonValidator(updateOrganizationSchema),
     async (c) => {
       const permission = ensureOwner(c)
@@ -314,12 +326,32 @@ export function registerOrgCoreRoutes<T extends { Variables: OrgRouteVariables }
         }, 400)
       }
 
+      const currentMetadata = normalizeOrganizationMetadata(payload.organization.metadata).metadata
+      const enablesRequireSso = input.requireSso === true && currentMetadata.requireSso !== true
+      const enablesVersionPinning = Array.isArray(input.allowedDesktopVersions) && input.allowedDesktopVersions.length > 0
+      if (enablesRequireSso || enablesVersionPinning) {
+        const entitlement = checkEntitlement(payload.organization.metadata, "orgControls")
+        if (!entitlement.ok) {
+          return c.json(entitlement.response, entitlement.status)
+        }
+      }
+
+      const enablesBranding = (typeof input.brandLogoUrl === "string") || (typeof input.brandAccentColor === "string")
+      if (enablesBranding) {
+        const entitlement = checkEntitlement(payload.organization.metadata, "desktopPolicies")
+        if (!entitlement.ok) {
+          return c.json(entitlement.response, entitlement.status)
+        }
+      }
+
       const updated = await updateOrganizationSettings({
         organizationId: payload.organization.id,
         name: input.name,
         allowedEmailDomains: normalizedDomains.domains,
         allowedDesktopVersions: input.allowedDesktopVersions,
         requireSso: input.requireSso,
+        brandLogoUrl: input.brandLogoUrl,
+        brandAccentColor: input.brandAccentColor,
       })
 
       if (!updated) {
@@ -335,43 +367,28 @@ export function registerOrgCoreRoutes<T extends { Variables: OrgRouteVariables }
     describeRoute({
       tags: ["Organizations"],
       hide: true,
-      summary: "Resolve organization SSO by email",
-      description: "Returns the org SSO entry URL for an email address when the matching organization requires SSO.",
+      summary: "Resolve required organization SSO by email",
+      description: "Returns the org SSO entry URL when the email belongs to a member of any organization with SSO or SCIM configured.",
       responses: {
         200: jsonResponse("Organization SSO resolution returned successfully.", resolveSsoByEmailResponseSchema),
-        204: { description: "No enforced organization SSO route matched this email." },
+        204: { description: "No organization SSO or SCIM requirement matched this email." },
         400: jsonResponse("The SSO resolution query parameters were invalid.", invalidRequestSchema),
       },
     }),
+    publicRoute,
     queryValidator(resolveSsoByEmailQuerySchema),
     async (c) => {
       const query = c.req.valid("query")
-      const domain = query.email.slice(query.email.lastIndexOf("@") + 1).toLowerCase()
-      const matches = await db
-        .select({
-          slug: OrganizationTable.slug,
-          metadata: OrganizationTable.metadata,
-          signInPath: SsoConnectionTable.signInPath,
-          domain: SsoConnectionTable.domain,
-        })
-        .from(OrganizationTable)
-        .innerJoin(SsoConnectionTable, eq(OrganizationTable.id, SsoConnectionTable.organizationId))
-        .where(eq(SsoConnectionTable.domain, domain))
-
-      const match = matches.find((row) => {
-        const metadata = row.metadata && typeof row.metadata === "object" ? row.metadata as Record<string, unknown> : {}
-        return metadata.requireSso === true
-      })
-
-      if (!match) {
+      const requirement = await findEnterpriseAuthRequirementForEmail(query.email)
+      if (!requirement) {
         return c.body(null, 204)
       }
 
       return c.json({
         requireSso: true,
-        organizationSlug: match.slug,
-        signInPath: match.signInPath,
-        signInUrl: new URL(match.signInPath, env.betterAuthTrustedOrigins[0] ?? env.betterAuthUrl).toString(),
+        organizationSlug: requirement.organizationSlug,
+        signInPath: requirement.signInPath,
+        signInUrl: new URL(requirement.signInPath, env.betterAuthTrustedOrigins[0] ?? env.betterAuthUrl).toString(),
       })
     },
   )
@@ -388,12 +405,23 @@ export function registerOrgCoreRoutes<T extends { Variables: OrgRouteVariables }
         404: jsonResponse("The organization could not be found.", notFoundSchema),
       },
     }),
-    requireUserMiddleware,
-    resolveOrganizationContextMiddleware,
+    orgMemberRoute(),
     resolveMemberTeamsMiddleware,
-    (c) => {
+    async (c) => {
       const payload = c.get("organizationContext")
       const owner = payload.members.find((member: typeof payload.members[number]) => member.isOwner) ?? null
+      const [ssoRows, scimRows] = await Promise.all([
+        db
+          .select({ id: SsoConnectionTable.id })
+          .from(SsoConnectionTable)
+          .where(eq(SsoConnectionTable.organizationId, payload.organization.id))
+          .limit(1),
+        db
+          .select({ id: ScimProviderTable.id })
+          .from(ScimProviderTable)
+          .where(eq(ScimProviderTable.organizationId, payload.organization.id))
+          .limit(1),
+      ])
 
       return c.json({
         ...payload,
@@ -410,6 +438,12 @@ export function registerOrgCoreRoutes<T extends { Variables: OrgRouteVariables }
             : null,
         },
         currentMemberTeams: c.get("memberTeams") ?? [],
+        plan: parseOrganizationPlan(payload.organization.metadata),
+        entitlements: getOrganizationEntitlements(payload.organization.metadata),
+        authMethods: {
+          sso: Boolean(ssoRows[0]),
+          scim: Boolean(scimRows[0]),
+        },
       })
     },
   )

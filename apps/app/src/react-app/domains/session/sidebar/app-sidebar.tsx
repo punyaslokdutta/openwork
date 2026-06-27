@@ -59,6 +59,10 @@ import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import {
@@ -95,6 +99,7 @@ import {
   type SessionGroupDefinition,
 } from "./session-management-store";
 import { cn } from "@/lib/utils";
+import { useBrandLogoUrl } from "../../cloud/brand-theme";
 import { WorkspaceIcon } from "../../../design-system/workspace-icon";
 import { getSessionActivityStatusLabel, type SessionActivityStatus } from "../status/session-activity-store";
 
@@ -161,59 +166,23 @@ type SessionActionsProps = {
   isArchived: boolean;
 };
 
-function SessionGroupSubmenu({ workspaceId, sessionId }: { workspaceId: string; sessionId: string }) {
+type SessionMenuContentProps = {
+  variant: "dropdown" | "context";
+  sessionId: string;
+  workspaceId: string;
+  isPinned: boolean;
+  isArchived: boolean;
+};
+
+function SessionMenuContent({ variant, sessionId, workspaceId, isPinned, isArchived }: SessionMenuContentProps) {
   const ctx = useSidebarContext();
   const { groups, assignments } = useWorkspaceGroups(workspaceId);
   const store = useSessionManagementStore;
   const assignedGroupId = assignments[sessionId] ?? null;
-  return (
-    <DropdownMenuSub>
-      <DropdownMenuSubTrigger>
-        <Tag className="size-4" />
-        {t("session_management.move_to_group")}
-      </DropdownMenuSubTrigger>
-      <DropdownMenuSubContent className="w-52">
-        <DropdownMenuItem
-          onClick={() => store.getState().assignGroup(workspaceId, sessionId, null)}
-          disabled={!assignedGroupId}
-        >
-          {t("session_management.no_group")}
-        </DropdownMenuItem>
-        {groups.length ? <DropdownMenuSeparator /> : null}
-        {groups.map((group) => (
-          <DropdownMenuItem
-            key={group.id}
-            onClick={() => store.getState().assignGroup(workspaceId, sessionId, group.id)}
-            disabled={assignedGroupId === group.id}
-          >
-            {group.label}
-          </DropdownMenuItem>
-        ))}
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={() => ctx.onOpenCreateGroupModal?.(workspaceId)}>
-          <FolderPlus className="size-4" />
-          {t("session_management.new_group")}
-        </DropdownMenuItem>
-      </DropdownMenuSubContent>
-    </DropdownMenuSub>
-  );
-}
 
-function SessionActions({ className, sessionId, workspaceId, isPinned, isArchived }: SessionActionsProps) {
-  const ctx = useSidebarContext();
-  const store = useSessionManagementStore;
-  if (!useCanManageSession()) return null;
-
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger className="size-6 text-muted-foreground"
-        render={
-          <Button variant="ghost" size="icon-sm" className={cn("size-6", className)}>
-            <MoreHorizontal className="size-4" />
-          </Button>
-        }
-      />
-      <DropdownMenuContent align="end" side="bottom" sideOffset={4} alignOffset={-4} className="w-56">
+  if (variant === "dropdown") {
+    return (
+      <>
         <DropdownMenuItem onClick={() => store.getState().togglePin(sessionId)}>
           {isPinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
           {isPinned ? t("session_management.unpin_session") : t("session_management.pin_session")}
@@ -224,9 +193,48 @@ function SessionActions({ className, sessionId, workspaceId, isPinned, isArchive
             {t("workspace_list.rename_session")}
           </DropdownMenuItem>
         ) : null}
-        {!isArchived ? (
-          <SessionGroupSubmenu workspaceId={workspaceId} sessionId={sessionId} />
-        ) : null}
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>
+            <Tag className="size-4" />
+            {t("session_management.move_to_group")}
+          </DropdownMenuSubTrigger>
+          <DropdownMenuSubContent className="w-52">
+            {groups.length === 0 ? (
+              <DropdownMenuItem onClick={() => ctx.onOpenCreateGroupModal?.(workspaceId)}>
+                <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                  {t("session_management.no_groups_yet")}
+                </span>
+                <span className="ml-auto flex size-5 shrink-0 items-center justify-center rounded-full bg-foreground/10 text-foreground">
+                  <Plus className="size-3.5" />
+                </span>
+              </DropdownMenuItem>
+            ) : (
+              <>
+                <DropdownMenuItem
+                  onClick={() => store.getState().assignGroup(workspaceId, sessionId, null)}
+                  disabled={!assignedGroupId}
+                >
+                  {t("session_management.no_group")}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                {groups.map((group) => (
+                  <DropdownMenuItem
+                    key={group.id}
+                    onClick={() => store.getState().assignGroup(workspaceId, sessionId, group.id)}
+                    disabled={assignedGroupId === group.id}
+                  >
+                    {group.label}
+                  </DropdownMenuItem>
+                ))}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={() => ctx.onOpenCreateGroupModal?.(workspaceId)}>
+                  <FolderPlus className="size-4" />
+                  {t("session_management.new_group")}
+                </DropdownMenuItem>
+              </>
+            )}
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
         {ctx.onArchiveSession ? (
           <DropdownMenuItem onClick={() => ctx.onArchiveSession?.(sessionId, !isArchived)}>
             {isArchived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
@@ -242,6 +250,103 @@ function SessionActions({ className, sessionId, workspaceId, isPinned, isArchive
             </DropdownMenuItem>
           </>
         ) : null}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <ContextMenuItem onClick={() => store.getState().togglePin(sessionId)}>
+        {isPinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
+        {isPinned ? t("session_management.unpin_session") : t("session_management.pin_session")}
+      </ContextMenuItem>
+      {ctx.onOpenRenameSession ? (
+        <ContextMenuItem onClick={() => ctx.onOpenRenameSession?.(sessionId)}>
+          <Pencil className="size-4" />
+          {t("workspace_list.rename_session")}
+        </ContextMenuItem>
+      ) : null}
+      <ContextMenuSub>
+        <ContextMenuSubTrigger>
+          <Tag className="mr-2 size-4" />
+          {t("session_management.move_to_group")}
+        </ContextMenuSubTrigger>
+        <ContextMenuSubContent>
+          {groups.length === 0 ? (
+            <ContextMenuItem onClick={() => ctx.onOpenCreateGroupModal?.(workspaceId)}>
+              <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                {t("session_management.no_groups_yet")}
+              </span>
+              <span className="ml-auto flex size-5 shrink-0 items-center justify-center rounded-full bg-foreground/10 text-foreground">
+                <Plus className="size-3.5" />
+              </span>
+            </ContextMenuItem>
+          ) : (
+            <>
+              <ContextMenuItem
+                onClick={() => store.getState().assignGroup(workspaceId, sessionId, null)}
+                disabled={!assignedGroupId}
+              >
+                {t("session_management.no_group")}
+              </ContextMenuItem>
+              <ContextMenuSeparator />
+              {groups.map((group) => (
+                <ContextMenuItem
+                  key={group.id}
+                  onClick={() => store.getState().assignGroup(workspaceId, sessionId, group.id)}
+                  disabled={assignedGroupId === group.id}
+                >
+                  {group.label}
+                </ContextMenuItem>
+              ))}
+              <ContextMenuSeparator />
+              <ContextMenuItem onClick={() => ctx.onOpenCreateGroupModal?.(workspaceId)}>
+                <FolderPlus className="size-4" />
+                {t("session_management.new_group")}
+              </ContextMenuItem>
+            </>
+          )}
+        </ContextMenuSubContent>
+      </ContextMenuSub>
+      {ctx.onArchiveSession ? (
+        <ContextMenuItem onClick={() => ctx.onArchiveSession?.(sessionId, !isArchived)}>
+          {isArchived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
+          {isArchived ? t("session_management.unarchive_session") : t("session_management.archive_session")}
+        </ContextMenuItem>
+      ) : null}
+      {ctx.onOpenDeleteSession ? (
+        <>
+          <ContextMenuSeparator />
+          <ContextMenuItem variant="destructive" onClick={() => ctx.onOpenDeleteSession?.(sessionId)}>
+            <Trash2 className="size-4" />
+            {t("workspace_list.delete_session")}
+          </ContextMenuItem>
+        </>
+      ) : null}
+    </>
+  );
+}
+
+function SessionActions({ className, sessionId, workspaceId, isPinned, isArchived }: SessionActionsProps) {
+  if (!useCanManageSession()) return null;
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger className="size-6 text-muted-foreground"
+        render={
+          <Button variant="ghost" size="icon-sm" className={cn("size-6", className)}>
+            <MoreHorizontal className="size-4" />
+          </Button>
+        }
+      />
+      <DropdownMenuContent align="end" side="bottom" sideOffset={4} alignOffset={-4} className="w-56">
+        <SessionMenuContent
+          variant="dropdown"
+          sessionId={sessionId}
+          workspaceId={workspaceId}
+          isPinned={isPinned}
+          isArchived={isArchived}
+        />
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -256,36 +361,19 @@ type SessionContextMenuProps = {
 };
 
 function SessionContextMenu({ children, sessionId, workspaceId, isPinned, isArchived }: SessionContextMenuProps) {
-  const ctx = useSidebarContext();
-  const store = useSessionManagementStore;
   if (!useCanManageSession()) return children;
 
   return (
     <ContextMenu>
       <ContextMenuTrigger render={children} />
       <ContextMenuContent className="w-56">
-        <ContextMenuItem onClick={() => store.getState().togglePin(sessionId)}>
-          {isPinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
-          {isPinned ? t("session_management.unpin_session") : t("session_management.pin_session")}
-        </ContextMenuItem>
-        {ctx.onOpenRenameSession ? (
-          <ContextMenuItem onClick={() => ctx.onOpenRenameSession?.(sessionId)}>
-            <Pencil className="size-4" />
-            {t("workspace_list.rename_session")}
-          </ContextMenuItem>
-        ) : null}
-        {ctx.onArchiveSession ? (
-          <ContextMenuItem onClick={() => ctx.onArchiveSession?.(sessionId, !isArchived)}>
-            {isArchived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
-            {isArchived ? t("session_management.unarchive_session") : t("session_management.archive_session")}
-          </ContextMenuItem>
-        ) : null}
-        {ctx.onOpenDeleteSession ? (
-          <ContextMenuItem variant="destructive" onClick={() => ctx.onOpenDeleteSession?.(sessionId)}>
-            <Trash2 className="size-4" />
-            {t("workspace_list.delete_session")}
-          </ContextMenuItem>
-        ) : null}
+        <SessionMenuContent
+          variant="context"
+          sessionId={sessionId}
+          workspaceId={workspaceId}
+          isPinned={isPinned}
+          isArchived={isArchived}
+        />
       </ContextMenuContent>
     </ContextMenu>
   );
@@ -636,6 +724,8 @@ export function AppSidebar(props: AppSidebarProps) {
     expandedSessionIds,
   };
 
+  const brandLogoUrl = useBrandLogoUrl();
+
   return (
     <SidebarContext.Provider value={contextValue}>
       <Sidebar
@@ -643,6 +733,18 @@ export function AppSidebar(props: AppSidebarProps) {
         className="mac:**:data-[sidebar=sidebar]:bg-transparent"
       >
         <div className="hidden h-14 mac:block mac:titlebar-drag"/>
+        {brandLogoUrl ? (
+          <div
+            data-testid="brand-logo"
+            className="flex shrink-0 items-center px-3 pb-3 pt-2 mac:pt-0"
+          >
+            <img
+              src={brandLogoUrl}
+              alt="Organization logo"
+              className="h-9 max-h-9 w-auto max-w-[180px] object-contain object-left"
+            />
+          </div>
+        ) : null}
         <LazyMotion features={domMax}>
           <m.div
             layoutScroll
@@ -1016,7 +1118,27 @@ function WorkspaceSidebarGroup({
                           className="text-muted-foreground text-xs"
                           onClick={() => showMoreSessions(workspace.id, activeRootCount)}
                         >
-                          <span className="truncate">{showMoreLabel}</span>
+                          <span className="flex min-w-0 items-center gap-1">
+                            <span className="truncate">{showMoreLabel}</span>
+                            <span aria-hidden className="shrink-0">⋅</span>
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              className="shrink-0 hover:text-foreground"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                ctx.onOpenCreateGroupModal?.(workspace.id);
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key !== "Enter" && event.key !== " ") return;
+                                event.preventDefault();
+                                event.stopPropagation();
+                                ctx.onOpenCreateGroupModal?.(workspace.id);
+                              }}
+                            >
+                              {t("session_management.create_group")}
+                            </span>
+                          </span>
                         </SidebarMenuSubButton>
                       </SidebarMenuSubItem>
                     ) : null}
@@ -1165,6 +1287,21 @@ function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, tree,
   forcedExpandedSessionIds: Set<string>;
   store: typeof useSessionManagementStore;
 }) {
+  const [previewCountByGroup, setPreviewCountByGroup] = React.useState<Record<string, number>>({});
+
+  const groupPreviewCount = (groupId: string) =>
+    previewCountByGroup[groupId] ?? MAX_SESSIONS_PREVIEW;
+
+  const showMoreInGroup = React.useCallback((groupId: string, totalCount: number) => {
+    setPreviewCountByGroup((current) => ({
+      ...current,
+      [groupId]: Math.min(
+        (current[groupId] ?? MAX_SESSIONS_PREVIEW) + MAX_SESSIONS_PREVIEW,
+        totalCount,
+      ),
+    }));
+  }, []);
+
   // Partition root rows into per-group buckets + ungrouped.
   const rootRowsByGroup = new Map<string, FlattenedSessionRow[]>();
   const ungroupedRows: FlattenedSessionRow[] = [];
@@ -1214,6 +1351,7 @@ function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, tree,
   const renderGroup = (group: SessionGroupDefinition) => {
     const rows = rootRowsByGroup.get(group.id) ?? [];
     const expanded = !(store.getState().groupsByWorkspace[workspaceId]?.collapsedGroupIds ?? []).includes(group.id);
+    const limit = groupPreviewCount(group.id);
 
     return (
       <SessionGroupSection
@@ -1224,11 +1362,17 @@ function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, tree,
         workspaceId={workspaceId}
         store={store}
         renderRow={renderRow}
+        previewCount={limit}
+        onShowMore={() => showMoreInGroup(group.id, rows.length)}
       />
     );
   };
 
   const ungroupedExpanded = !(store.getState().groupsByWorkspace[workspaceId]?.collapsedGroupIds ?? []).includes(UNGROUPED_GROUP_ID);
+  const ungroupedLimit = groupPreviewCount(UNGROUPED_GROUP_ID);
+  const visibleUngroupedRows = ungroupedRows.slice(0, ungroupedLimit);
+  const ungroupedRemaining = Math.max(0, ungroupedRows.length - ungroupedLimit);
+  const visibleUngroupedRootIds = visibleUngroupedRows.map((r) => r.session.id);
 
   return (
     <>
@@ -1254,7 +1398,48 @@ function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, tree,
               onToggle={() => store.getState().toggleGroupExpanded(workspaceId, UNGROUPED_GROUP_ID)}
             />
             <CollapsibleContent>
-              {ungroupedRows.map(renderRow)}
+              <Reorder.Group
+                as="div"
+                axis="y"
+                values={visibleUngroupedRootIds}
+                onReorder={(ids) => {
+                  const allRootIds = sessionRows.filter((r) => r.depth === 0).map((r) => r.session.id);
+                  const ungroupedSet = new Set(ungroupedRows.map((r) => r.session.id));
+                  const visibleSet = new Set(ids);
+                  const fullUngrouped = [...ids, ...ungroupedRows.map((r) => r.session.id).filter((id) => !visibleSet.has(id))];
+                  let ui = 0;
+                  const full = allRootIds.map((id) => ungroupedSet.has(id) ? fullUngrouped[ui++] : id);
+                  store.getState().reorderSessions(workspaceId, full);
+                }}
+                className="flex flex-col"
+              >
+                {visibleUngroupedRows.map((row) => (
+                  <React.Fragment key={row.session.id}>
+                    <SessionMenuItem
+                      session={row.session}
+                      depth={row.depth}
+                      tree={tree}
+                      workspaceId={workspaceId}
+                      forcedExpandedSessionIds={forcedExpandedSessionIds}
+                      isPinned={pinnedIds.has(row.session.id)}
+                      draggable={row.depth === 0}
+                    />
+                    {(childrenByParent.get(row.session.id) ?? []).map(renderRow)}
+                  </React.Fragment>
+                ))}
+              </Reorder.Group>
+              {ungroupedRemaining > 0 ? (
+                <SidebarMenuSubItem>
+                  <SidebarMenuSubButton
+                    className="text-muted-foreground text-xs"
+                    onClick={() => showMoreInGroup(UNGROUPED_GROUP_ID, ungroupedRows.length)}
+                  >
+                    <span className="truncate">
+                      {t("workspace_list.show_more", { count: Math.min(MAX_SESSIONS_PREVIEW, ungroupedRemaining) })}
+                    </span>
+                  </SidebarMenuSubButton>
+                </SidebarMenuSubItem>
+              ) : null}
             </CollapsibleContent>
           </Collapsible>
         </GroupDropZone>
@@ -1263,15 +1448,19 @@ function GroupedSessionList({ sessionRows, groups, assignments, pinnedIds, tree,
   );
 }
 
-function SessionGroupSection({ group, rows, expanded, workspaceId, store, renderRow }: {
+function SessionGroupSection({ group, rows, expanded, workspaceId, store, renderRow, previewCount, onShowMore }: {
   group: SessionGroupDefinition;
   rows: FlattenedSessionRow[];
   expanded: boolean;
   workspaceId: string;
   store: typeof useSessionManagementStore;
   renderRow: (row: FlattenedSessionRow) => React.ReactNode;
+  previewCount: number;
+  onShowMore: () => void;
 }) {
   const dragControls = useDragControls();
+  const visibleRows = rows.slice(0, previewCount);
+  const remaining = Math.max(0, rows.length - previewCount);
 
   return (
     <Reorder.Item
@@ -1299,8 +1488,24 @@ function SessionGroupSection({ group, rows, expanded, workspaceId, store, render
             onTitlePointerDown={(event) => dragControls.start(event)}
           />
           <CollapsibleContent>
-            {rows.length > 0
-              ? rows.map(renderRow)
+            {visibleRows.length > 0
+              ? (
+                <>
+                  {visibleRows.map(renderRow)}
+                  {remaining > 0 ? (
+                    <SidebarMenuSubItem>
+                      <SidebarMenuSubButton
+                        className="text-muted-foreground text-xs"
+                        onClick={onShowMore}
+                      >
+                        <span className="truncate">
+                          {t("workspace_list.show_more", { count: Math.min(MAX_SESSIONS_PREVIEW, remaining) })}
+                        </span>
+                      </SidebarMenuSubButton>
+                    </SidebarMenuSubItem>
+                  ) : null}
+                </>
+              )
               : (
                 <SidebarMenuSubItem>
                   <SidebarMenuSubButton aria-disabled className="text-muted-foreground text-xs italic">

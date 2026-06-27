@@ -25,6 +25,25 @@ const GOOGLE_WORKSPACE_SCOPES = [
   "https://www.googleapis.com/auth/gmail.compose",
   "https://www.googleapis.com/auth/drive.file",
 ];
+const GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+const DRIVE_FULL_SCOPE = "https://www.googleapis.com/auth/drive";
+const CALENDAR_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events";
+const CHAT_SPACES_SCOPE = "https://www.googleapis.com/auth/chat.spaces.readonly";
+const CHAT_MESSAGES_READ_SCOPE = "https://www.googleapis.com/auth/chat.messages.readonly";
+const CHAT_MESSAGES_CREATE_SCOPE = "https://www.googleapis.com/auth/chat.messages.create";
+
+export const GOOGLE_WORKSPACE_OPTIONAL_FEATURES = {
+  gmailRead: [GMAIL_READONLY_SCOPE],
+  driveFull: [DRIVE_FULL_SCOPE],
+  calendarWrite: [CALENDAR_EVENTS_SCOPE],
+  chat: [CHAT_SPACES_SCOPE, CHAT_MESSAGES_READ_SCOPE, CHAT_MESSAGES_CREATE_SCOPE],
+} satisfies Record<string, string[]>;
+
+export type GoogleWorkspaceOptionalFeature = keyof typeof GOOGLE_WORKSPACE_OPTIONAL_FEATURES;
+
+function isGoogleWorkspaceOptionalFeature(value: string): value is GoogleWorkspaceOptionalFeature {
+  return Object.hasOwn(GOOGLE_WORKSPACE_OPTIONAL_FEATURES, value);
+}
 
 export const GOOGLE_WORKSPACE_EXTENSION_ACTIONS = [
   {
@@ -70,9 +89,68 @@ export const GOOGLE_WORKSPACE_EXTENSION_ACTIONS = [
   },
   {
     extensionId: GOOGLE_WORKSPACE_EXTENSION_ID,
+    action: "gmail_create_reply_draft",
+    title: "Create Gmail reply draft",
+    description: "Create a Gmail draft reply in an existing thread. This does not send email. Requires Gmail read access (gmail.readonly scope).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        messageId: { type: "string", description: "Gmail message id to reply to." },
+        body: { type: "string", description: "Plain text reply body." },
+        replyAll: { type: "boolean", description: "Reply to everyone on the original message. Defaults to true." },
+      },
+      required: ["messageId", "body"],
+      additionalProperties: false,
+    },
+  },
+  {
+    extensionId: GOOGLE_WORKSPACE_EXTENSION_ID,
+    action: "gmail_list_messages",
+    title: "List Gmail messages",
+    description: "List recent Gmail messages for the connected account. Requires Gmail read access (gmail.readonly scope).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Optional Gmail search query, e.g. 'is:unread' or 'from:someone@example.com'." },
+        maxResults: { type: "number", description: "Maximum messages to return." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    extensionId: GOOGLE_WORKSPACE_EXTENSION_ID,
+    action: "gmail_get_message",
+    title: "Read Gmail message",
+    description: "Read a Gmail message by id, including its plain text body and attachment metadata. Requires Gmail read access (gmail.readonly scope).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        messageId: { type: "string", description: "Gmail message id." },
+      },
+      required: ["messageId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    extensionId: GOOGLE_WORKSPACE_EXTENSION_ID,
+    action: "gmail_download_attachment",
+    title: "Download Gmail attachment",
+    description: "Download a Gmail attachment by message id and attachment id. Returns base64-encoded attachment bytes. Requires Gmail read access (gmail.readonly scope).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        messageId: { type: "string", description: "Gmail message id." },
+        attachmentId: { type: "string", description: "Gmail attachment id from gmail_get_message attachment metadata." },
+      },
+      required: ["messageId", "attachmentId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    extensionId: GOOGLE_WORKSPACE_EXTENSION_ID,
     action: "drive_search_files",
     title: "Search Drive files",
-    description: "Search files available to OpenWork through the connected Google Drive scope.",
+    description: "Search files available to OpenWork through the connected Google Drive scope. With full Drive access enabled, this searches the entire Drive.",
     inputSchema: {
       type: "object",
       properties: {
@@ -94,6 +172,84 @@ export const GOOGLE_WORKSPACE_EXTENSION_ACTIONS = [
         fileId: { type: "string", description: "Google Drive file id." },
       },
       required: ["fileId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    extensionId: GOOGLE_WORKSPACE_EXTENSION_ID,
+    action: "drive_update_file",
+    title: "Update Drive file",
+    description: "Replace the plain text content of a Drive file available to OpenWork by file id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        fileId: { type: "string", description: "Google Drive file id." },
+        content: { type: "string", description: "New plain text content for the file." },
+      },
+      required: ["fileId", "content"],
+      additionalProperties: false,
+    },
+  },
+  {
+    extensionId: GOOGLE_WORKSPACE_EXTENSION_ID,
+    action: "calendar_create_event",
+    title: "Create calendar event",
+    description: "Create an event on the connected Google Calendar. Requires calendar editing access (calendar.events scope).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        summary: { type: "string", description: "Event title." },
+        description: { type: "string", description: "Optional event description." },
+        location: { type: "string", description: "Optional event location." },
+        start: { type: "string", description: "Event start as ISO datetime." },
+        end: { type: "string", description: "Event end as ISO datetime." },
+        timeZone: { type: "string", description: "Optional IANA time zone, e.g. 'Europe/Paris'." },
+        attendees: { type: "array", items: { type: "string" }, description: "Optional attendee email addresses." },
+      },
+      required: ["summary", "start", "end"],
+      additionalProperties: false,
+    },
+  },
+  {
+    extensionId: GOOGLE_WORKSPACE_EXTENSION_ID,
+    action: "chat_list_spaces",
+    title: "List Google Chat spaces",
+    description: "List Google Chat spaces for the connected account. Requires Google Chat access.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        maxResults: { type: "number", description: "Maximum spaces to return." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    extensionId: GOOGLE_WORKSPACE_EXTENSION_ID,
+    action: "chat_list_messages",
+    title: "List Google Chat messages",
+    description: "List recent messages in a Google Chat space. Requires Google Chat access.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string", description: "Chat space id or resource name, e.g. 'spaces/AAAA1234'." },
+        maxResults: { type: "number", description: "Maximum messages to return." },
+      },
+      required: ["spaceId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    extensionId: GOOGLE_WORKSPACE_EXTENSION_ID,
+    action: "chat_send_message",
+    title: "Send Google Chat message",
+    description: "Send a text message to a Google Chat space. Requires Google Chat access.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string", description: "Chat space id or resource name, e.g. 'spaces/AAAA1234'." },
+        text: { type: "string", description: "Message text." },
+      },
+      required: ["spaceId", "text"],
       additionalProperties: false,
     },
   },
@@ -133,7 +289,8 @@ function googleWorkspaceCredentials() {
   const missing: string[] = [];
   if (!clientId) missing.push(GOOGLE_WORKSPACE_CLIENT_ID_ENV);
   if (!clientSecret && !tokenBrokerUrl) missing.push(GOOGLE_WORKSPACE_CLIENT_SECRET_ENV);
-  return { clientId, clientSecret, tokenBrokerUrl, missing };
+  const customClient = clientId !== GOOGLE_WORKSPACE_DESKTOP_CLIENT_ID;
+  return { clientId, clientSecret, tokenBrokerUrl, missing, customClient };
 }
 
 function googleWorkspaceDir(config: ServerConfig): string {
@@ -312,6 +469,7 @@ function googleWorkspaceStatusPayload(record: Record<string, unknown> | null = n
   return {
     configured: credentials.missing.length === 0,
     missing: credentials.missing,
+    customClient: credentials.customClient,
     vault: googleWorkspaceVaultMode(),
     connected: googleWorkspaceAccountRecords(record).length > 0,
     account: googleWorkspaceSafeAccount(primary?.account),
@@ -458,16 +616,214 @@ function stringArrayField(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
 }
 
-function gmailRawMessage(input: { to: string[]; cc?: string[]; bcc?: string[]; subject: string; body: string }): string {
+function gmailRawMessage(input: { to: string[]; cc?: string[]; bcc?: string[]; subject: string; body: string; headers?: { name: string; value: string }[] }): string {
   return [
     `To: ${input.to.join(", ")}`,
     input.cc?.length ? `Cc: ${input.cc.join(", ")}` : null,
     input.bcc?.length ? `Bcc: ${input.bcc.join(", ")}` : null,
     `Subject: ${input.subject}`,
+    ...(input.headers ?? []).map((header) => `${header.name}: ${header.value}`),
     "Content-Type: text/plain; charset=UTF-8",
     "",
     input.body,
   ].filter((line): line is string => typeof line === "string").join("\r\n");
+}
+
+function splitEmailHeader(value: string): string[] {
+  const entries: string[] = [];
+  let current = "";
+  let quoted = false;
+  let escaped = false;
+  let angleDepth = 0;
+  for (const character of value) {
+    if (escaped) {
+      current += character;
+      escaped = false;
+      continue;
+    }
+    if (character === "\\" && quoted) {
+      current += character;
+      escaped = true;
+      continue;
+    }
+    if (character === "\"") quoted = !quoted;
+    if (!quoted && character === "<") angleDepth += 1;
+    if (!quoted && character === ">" && angleDepth > 0) angleDepth -= 1;
+    if (character === "," && !quoted && angleDepth === 0) {
+      const entry = current.trim();
+      if (entry) entries.push(entry);
+      current = "";
+      continue;
+    }
+    current += character;
+  }
+  const entry = current.trim();
+  if (entry) entries.push(entry);
+  return entries;
+}
+
+function emailHeaderKey(value: string): string {
+  const match = /<([^<>]+)>/.exec(value);
+  return (match?.[1] ?? value).trim().toLowerCase();
+}
+
+function uniqueEmailHeaders(values: string[], exclude: string[]): string[] {
+  const seen = new Set(exclude.map((value) => value.trim().toLowerCase()).filter(Boolean));
+  const recipients: string[] = [];
+  for (const value of values.flatMap(splitEmailHeader)) {
+    const key = emailHeaderKey(value);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    recipients.push(value);
+  }
+  return recipients;
+}
+
+function gmailReplySubject(subject: string): string {
+  const trimmed = subject.trim();
+  if (!trimmed) return "Re:";
+  return /^re\s*:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`;
+}
+
+function gmailReplyReferences(references: string, messageId: string): string {
+  const entries = references.trim().split(/\s+/).filter(Boolean);
+  return entries.includes(messageId) ? entries.join(" ") : [...entries, messageId].join(" ");
+}
+
+function requireScope(record: Record<string, unknown>, scope: string, code: string, message: string) {
+  const scopes = Array.isArray(record.scopes) ? record.scopes : [];
+  if (!scopes.includes(scope)) throw new ApiError(403, code, message);
+}
+
+function requireGmailReadScope(record: Record<string, unknown>) {
+  requireScope(record, GMAIL_READONLY_SCOPE, "google_gmail_read_not_granted", "Gmail read access is not granted for this account. Reconnect Google Workspace with Gmail read access enabled.");
+}
+
+function requireCalendarWriteScope(record: Record<string, unknown>) {
+  requireScope(record, CALENDAR_EVENTS_SCOPE, "google_calendar_write_not_granted", "Calendar editing access is not granted for this account. Reconnect Google Workspace with calendar editing enabled.");
+}
+
+function requireChatScope(record: Record<string, unknown>, scope: string) {
+  requireScope(record, scope, "google_chat_not_granted", "Google Chat access is not granted for this account. Reconnect Google Workspace with Google Chat enabled.");
+}
+
+function gmailHeader(payload: unknown, name: string): string {
+  if (!isRecord(payload) || !Array.isArray(payload.headers)) return "";
+  const header = payload.headers.filter(isRecord).find((entry) => typeof entry.name === "string" && entry.name.toLowerCase() === name.toLowerCase());
+  return header && typeof header.value === "string" ? header.value : "";
+}
+
+function gmailMessageSummary(message: unknown) {
+  if (!isRecord(message)) return null;
+  return {
+    id: typeof message.id === "string" ? message.id : null,
+    threadId: typeof message.threadId === "string" ? message.threadId : null,
+    snippet: typeof message.snippet === "string" ? message.snippet : null,
+    labelIds: Array.isArray(message.labelIds) ? message.labelIds.filter((item): item is string => typeof item === "string") : [],
+    subject: gmailHeader(message.payload, "Subject"),
+    from: gmailHeader(message.payload, "From"),
+    to: gmailHeader(message.payload, "To"),
+    date: gmailHeader(message.payload, "Date"),
+  };
+}
+
+function decodeBase64Url(data: string): Buffer {
+  return Buffer.from(data.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+}
+
+function decodeGmailBody(data: string): string {
+  return decodeBase64Url(data).toString("utf8");
+}
+
+function gmailMessageText(payload: unknown, mimePrefix = "text/plain"): string {
+  if (!isRecord(payload)) return "";
+  const mimeType = typeof payload.mimeType === "string" ? payload.mimeType : "";
+  const data = isRecord(payload.body) && typeof payload.body.data === "string" ? payload.body.data : "";
+  if (mimeType.startsWith(mimePrefix) && data) return decodeGmailBody(data);
+  const parts = Array.isArray(payload.parts) ? payload.parts : [];
+  for (const part of parts) {
+    const text = gmailMessageText(part, mimePrefix);
+    if (text) return text;
+  }
+  return "";
+}
+
+function gmailAttachmentMetadata(payload: unknown) {
+  const attachments: { attachmentId: string; filename: string; mimeType: string; size: number | null }[] = [];
+  const visit = (part: unknown) => {
+    if (!isRecord(part)) return;
+    const body = isRecord(part.body) ? part.body : null;
+    const attachmentId = typeof body?.attachmentId === "string" ? body.attachmentId : "";
+    if (attachmentId) {
+      attachments.push({
+        attachmentId,
+        filename: typeof part.filename === "string" ? part.filename : "",
+        mimeType: typeof part.mimeType === "string" ? part.mimeType : "",
+        size: typeof body?.size === "number" ? body.size : null,
+      });
+    }
+    const parts = Array.isArray(part.parts) ? part.parts : [];
+    for (const child of parts) visit(child);
+  };
+  visit(payload);
+  return attachments;
+}
+
+async function googleWorkspaceListMessages(config: ServerConfig, args: Record<string, unknown>) {
+  const query = readStringField(args, "query");
+  const maxResults = Math.min(Math.max(Number(args.maxResults ?? 10), 1), 50);
+  const { record, accessToken } = await googleWorkspaceAccessToken(config);
+  requireGmailReadScope(record);
+  const url = new URL("https://gmail.googleapis.com/gmail/v1/users/me/messages");
+  if (query) url.searchParams.set("q", query);
+  url.searchParams.set("maxResults", String(maxResults));
+  const list = await fetchGoogleJson(url.toString(), { headers: { Authorization: `Bearer ${accessToken}` } });
+  const ids = isRecord(list) && Array.isArray(list.messages)
+    ? list.messages.filter(isRecord).map((entry) => typeof entry.id === "string" ? entry.id : "").filter(Boolean)
+    : [];
+  const messages = await Promise.all(ids.map(async (id) => {
+    const message = await fetchGoogleJson(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Date`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    return gmailMessageSummary(message);
+  }));
+  return { messages, resultSizeEstimate: isRecord(list) && typeof list.resultSizeEstimate === "number" ? list.resultSizeEstimate : null };
+}
+
+async function googleWorkspaceGetMessage(config: ServerConfig, args: Record<string, unknown>) {
+  const messageId = readStringField(args, "messageId");
+  if (!messageId) throw new ApiError(400, "invalid_payload", "messageId is required");
+  const { record, accessToken } = await googleWorkspaceAccessToken(config);
+  requireGmailReadScope(record);
+  const message = await fetchGoogleJson(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}?format=full`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+  );
+  const payload = isRecord(message) ? message.payload : null;
+  const body = gmailMessageText(payload) || gmailMessageText(payload, "text/html");
+  return { ...gmailMessageSummary(message), body, attachments: gmailAttachmentMetadata(payload) };
+}
+
+async function googleWorkspaceDownloadAttachment(config: ServerConfig, args: Record<string, unknown>) {
+  const messageId = readStringField(args, "messageId");
+  const attachmentId = readStringField(args, "attachmentId");
+  if (!messageId || !attachmentId) throw new ApiError(400, "invalid_payload", "messageId and attachmentId are required");
+  const { record, accessToken } = await googleWorkspaceAccessToken(config);
+  requireGmailReadScope(record);
+  const attachment = await fetchGoogleJson(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+  );
+  if (!isRecord(attachment) || typeof attachment.data !== "string") throw new Error("Gmail attachment download did not return data.");
+  const data = attachment.data;
+  const content = decodeBase64Url(data);
+  return {
+    messageId,
+    attachmentId,
+    size: isRecord(attachment) && typeof attachment.size === "number" ? attachment.size : content.byteLength,
+    dataBase64: content.toString("base64"),
+  };
 }
 
 async function googleWorkspaceListEvents(config: ServerConfig, args: Record<string, unknown>) {
@@ -497,6 +853,48 @@ async function googleWorkspaceCreateDraft(config: ServerConfig, args: Record<str
     method: "POST",
     headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({ message: { raw: base64UrlString(gmailRawMessage({ to, cc, bcc, subject, body })) } }),
+  });
+}
+
+async function googleWorkspaceCreateReplyDraft(config: ServerConfig, args: Record<string, unknown>) {
+  const messageId = readStringField(args, "messageId");
+  const body = typeof args.body === "string" ? args.body : "";
+  const replyAll = args.replyAll !== false;
+  if (!messageId || !body.trim()) throw new ApiError(400, "invalid_payload", "messageId and body are required");
+  const { record, accessToken } = await googleWorkspaceAccessToken(config);
+  requireGmailReadScope(record);
+  const url = new URL(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}`);
+  url.searchParams.set("format", "metadata");
+  for (const header of ["Message-ID", "References", "Reply-To", "Subject", "From", "To", "Cc"]) url.searchParams.append("metadataHeaders", header);
+  const message = await fetchGoogleJson(url.toString(), { headers: { Authorization: `Bearer ${accessToken}` } });
+  const payload = isRecord(message) ? message.payload : null;
+  const threadId = isRecord(message) && typeof message.threadId === "string" ? message.threadId : "";
+  const originalMessageId = gmailHeader(payload, "Message-ID");
+  if (!threadId || !originalMessageId) throw new Error("Gmail message is missing thread metadata required to create a reply draft.");
+  const account = googleWorkspaceSafeAccount(record.account);
+  const ownEmail = typeof account?.email === "string" ? account.email : "";
+  const replyTarget = gmailHeader(payload, "Reply-To") || gmailHeader(payload, "From");
+  const to = uniqueEmailHeaders(replyAll ? [replyTarget, gmailHeader(payload, "To")] : [replyTarget], [ownEmail]);
+  const cc = replyAll ? uniqueEmailHeaders([gmailHeader(payload, "Cc")], [ownEmail, ...to.map(emailHeaderKey)]) : [];
+  if (!to.length) throw new ApiError(400, "invalid_payload", "Original message does not include reply recipients");
+  return fetchGoogleJson("https://gmail.googleapis.com/gmail/v1/users/me/drafts", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      message: {
+        threadId,
+        raw: base64UrlString(gmailRawMessage({
+          to,
+          cc,
+          subject: gmailReplySubject(gmailHeader(payload, "Subject")),
+          body,
+          headers: [
+            { name: "In-Reply-To", value: originalMessageId },
+            { name: "References", value: gmailReplyReferences(gmailHeader(payload, "References"), originalMessageId) },
+          ],
+        })),
+      },
+    }),
   });
 }
 
@@ -530,6 +928,82 @@ async function googleWorkspaceReadFile(config: ServerConfig, args: Record<string
   return { metadata, content };
 }
 
+async function googleWorkspaceUpdateFile(config: ServerConfig, args: Record<string, unknown>) {
+  const fileId = readStringField(args, "fileId");
+  const content = typeof args.content === "string" ? args.content : "";
+  if (!fileId || !content) throw new ApiError(400, "invalid_payload", "fileId and content are required");
+  const { accessToken } = await googleWorkspaceAccessToken(config);
+  return fetchGoogleJson(`https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media&fields=id,name,mimeType,webViewLink,modifiedTime`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "text/plain; charset=UTF-8" },
+    body: content,
+  });
+}
+
+async function googleWorkspaceCreateEvent(config: ServerConfig, args: Record<string, unknown>) {
+  const summary = readStringField(args, "summary");
+  const start = readStringField(args, "start");
+  const end = readStringField(args, "end");
+  if (!summary || !start || !end) throw new ApiError(400, "invalid_payload", "summary, start, and end are required");
+  const description = readStringField(args, "description");
+  const location = readStringField(args, "location");
+  const timeZone = readStringField(args, "timeZone");
+  const attendees = stringArrayField(args.attendees);
+  const { record, accessToken } = await googleWorkspaceAccessToken(config);
+  requireCalendarWriteScope(record);
+  return fetchGoogleJson("https://www.googleapis.com/calendar/v3/calendars/primary/events", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      summary,
+      ...(description ? { description } : {}),
+      ...(location ? { location } : {}),
+      start: { dateTime: start, ...(timeZone ? { timeZone } : {}) },
+      end: { dateTime: end, ...(timeZone ? { timeZone } : {}) },
+      ...(attendees.length ? { attendees: attendees.map((email) => ({ email })) } : {}),
+    }),
+  });
+}
+
+function chatSpaceName(args: Record<string, unknown>): string {
+  const spaceId = readStringField(args, "spaceId");
+  if (!spaceId) throw new ApiError(400, "invalid_payload", "spaceId is required");
+  return spaceId.startsWith("spaces/") ? spaceId : `spaces/${spaceId}`;
+}
+
+async function googleWorkspaceListChatSpaces(config: ServerConfig, args: Record<string, unknown>) {
+  const maxResults = Math.min(Math.max(Number(args.maxResults ?? 25), 1), 100);
+  const { record, accessToken } = await googleWorkspaceAccessToken(config);
+  requireChatScope(record, CHAT_SPACES_SCOPE);
+  const url = new URL("https://chat.googleapis.com/v1/spaces");
+  url.searchParams.set("pageSize", String(maxResults));
+  return fetchGoogleJson(url.toString(), { headers: { Authorization: `Bearer ${accessToken}` } });
+}
+
+async function googleWorkspaceListChatMessages(config: ServerConfig, args: Record<string, unknown>) {
+  const space = chatSpaceName(args);
+  const maxResults = Math.min(Math.max(Number(args.maxResults ?? 25), 1), 100);
+  const { record, accessToken } = await googleWorkspaceAccessToken(config);
+  requireChatScope(record, CHAT_MESSAGES_READ_SCOPE);
+  const url = new URL(`https://chat.googleapis.com/v1/${space}/messages`);
+  url.searchParams.set("pageSize", String(maxResults));
+  url.searchParams.set("orderBy", "createTime desc");
+  return fetchGoogleJson(url.toString(), { headers: { Authorization: `Bearer ${accessToken}` } });
+}
+
+async function googleWorkspaceSendChatMessage(config: ServerConfig, args: Record<string, unknown>) {
+  const space = chatSpaceName(args);
+  const text = typeof args.text === "string" ? args.text.trim() : "";
+  if (!text) throw new ApiError(400, "invalid_payload", "text is required");
+  const { record, accessToken } = await googleWorkspaceAccessToken(config);
+  requireChatScope(record, CHAT_MESSAGES_CREATE_SCOPE);
+  return fetchGoogleJson(`https://chat.googleapis.com/v1/${space}/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+  });
+}
+
 export async function callGoogleWorkspaceExtensionAction(config: ServerConfig, action: string, args: Record<string, unknown>, context: Record<string, unknown>) {
   if (action === "status") {
     return {
@@ -542,8 +1016,17 @@ export async function callGoogleWorkspaceExtensionAction(config: ServerConfig, a
   }
   if (action === "calendar_list_events") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceListEvents(config, args), context };
   if (action === "gmail_create_draft") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceCreateDraft(config, args), context };
+  if (action === "gmail_create_reply_draft") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceCreateReplyDraft(config, args), context };
+  if (action === "gmail_list_messages") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceListMessages(config, args), context };
+  if (action === "gmail_get_message") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceGetMessage(config, args), context };
+  if (action === "gmail_download_attachment") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceDownloadAttachment(config, args), context };
   if (action === "drive_search_files") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceSearchFiles(config, args), context };
   if (action === "drive_read_file") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceReadFile(config, args), context };
+  if (action === "drive_update_file") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceUpdateFile(config, args), context };
+  if (action === "calendar_create_event") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceCreateEvent(config, args), context };
+  if (action === "chat_list_spaces") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceListChatSpaces(config, args), context };
+  if (action === "chat_list_messages") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceListChatMessages(config, args), context };
+  if (action === "chat_send_message") return { ok: true, extensionId: GOOGLE_WORKSPACE_EXTENSION_ID, action, result: await googleWorkspaceSendChatMessage(config, args), context };
   return null;
 }
 
@@ -593,6 +1076,16 @@ export async function googleWorkspaceRunScopeSmokeTest(config: ServerConfig) {
       gmailDraftId: isRecord(draft) && typeof draft.id === "string" ? draft.id : null,
     },
   });
+}
+
+export async function googleWorkspaceSetActiveAccount(config: ServerConfig, accountId: string) {
+  const vault = await readGoogleWorkspaceVault(config);
+  const accounts = googleWorkspaceAccountRecords(vault);
+  const account = accounts.find((entry) => googleWorkspaceAccountId(entry) === accountId);
+  if (!account) throw new ApiError(404, "google_workspace_account_not_found", "Google Workspace account is not connected.");
+  await writeGoogleWorkspaceAccountsVault(config, accounts, accountId);
+  const nextVault = await readGoogleWorkspaceVault(config);
+  return googleWorkspaceStatusPayload(nextVault, { testStatus: "Default Google Workspace account updated." });
 }
 
 export async function googleWorkspaceDisconnect(config: ServerConfig, accountId: string | null = null) {
@@ -647,11 +1140,17 @@ export function createGoogleWorkspaceConnectFlowManager(config: ServerConfig) {
     flows.delete(flowId);
   };
 
-  const start = async () => {
+  const start = async (options: { gmailRead?: boolean; features?: string[] } = {}) => {
     const credentials = googleWorkspaceCredentials();
     if (credentials.missing.length > 0) {
       throw new ApiError(400, "google_oauth_not_configured", `Missing Google OAuth configuration: ${credentials.missing.join(", ")}`);
     }
+    const features = new Set((options.features ?? []).filter(isGoogleWorkspaceOptionalFeature));
+    if (options.gmailRead) features.add("gmailRead");
+    if (features.size > 0 && !credentials.customClient) {
+      throw new ApiError(400, "google_extra_scopes_require_custom_client", "Extra Google permissions (Gmail read, full Drive, calendar editing, Google Chat) are only available when using your own Google OAuth client.");
+    }
+    const scopes = [...GOOGLE_WORKSPACE_SCOPES, ...[...features].flatMap((feature) => GOOGLE_WORKSPACE_OPTIONAL_FEATURES[feature])];
     const flowId = base64Url(randomBytes(18));
     const state = base64Url(randomBytes(24));
     const pkce = createGoogleWorkspacePkce();
@@ -699,7 +1198,7 @@ export function createGoogleWorkspaceConnectFlowManager(config: ServerConfig) {
             const record = {
               version: 1,
               account,
-              scopes: typeof token.scope === "string" ? token.scope.split(/\s+/).filter(Boolean) : GOOGLE_WORKSPACE_SCOPES,
+              scopes: typeof token.scope === "string" ? token.scope.split(/\s+/).filter(Boolean) : scopes,
               token: {
                 accessToken: token.access_token,
                 refreshToken: typeof token.refresh_token === "string" ? token.refresh_token : null,
@@ -740,7 +1239,7 @@ export function createGoogleWorkspaceConnectFlowManager(config: ServerConfig) {
     authorizationUrl.searchParams.set("client_id", credentials.clientId);
     authorizationUrl.searchParams.set("redirect_uri", redirectUri);
     authorizationUrl.searchParams.set("response_type", "code");
-    authorizationUrl.searchParams.set("scope", GOOGLE_WORKSPACE_SCOPES.join(" "));
+    authorizationUrl.searchParams.set("scope", scopes.join(" "));
     authorizationUrl.searchParams.set("access_type", "offline");
     authorizationUrl.searchParams.set("prompt", "consent");
     authorizationUrl.searchParams.set("state", state);

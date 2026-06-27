@@ -4,6 +4,7 @@ import { toast } from "@/components/ui/sonner";
 
 import type { McpDirectoryInfo } from "@/app/constants";
 import type { CloudImportedPlugin } from "@/app/cloud/import-state";
+import type { PendingCloudPluginChange } from "@/app/cloud/desktop-cloud-sync";
 import { evaluateEnablement, type EnablementContext } from "@/app/enablement";
 import type { DenOrgMarketplaceResolved, DenOrgPlugin, DenOrgPluginResolved } from "@/app/lib/den";
 import { Button } from "@/components/ui/button";
@@ -30,6 +31,11 @@ import {
   SettingsListEmptyState,
   SettingsListSearchInput,
 } from "@/react-app/domains/settings/settings-list";
+import {
+  drainPendingMarketplacePlugin,
+  openMarketplacePluginEvent,
+  type OpenMarketplacePluginDetail,
+} from "@/react-app/shell/notifications";
 
 type AsyncResult = { ok: boolean; message: string };
 type MarketplacePackageStatus = "available" | "installed" | "update_available";
@@ -43,6 +49,7 @@ type DenSettingsExtensionsStore = {
   cloudOrgMarketplaces: () => DenOrgMarketplaceResolved[];
   cloudOrgMarketplacesStatus: () => string | null;
   importedCloudPlugins: () => Record<string, CloudImportedPlugin>;
+  pendingCloudPluginChanges: () => Record<string, PendingCloudPluginChange>;
   refreshCloudOrgMarketplaces: (options?: { force?: boolean }) => Promise<unknown>;
   importCloudOrgPlugin: (marketplaceId: string | null, plugin: DenOrgPlugin) => Promise<AsyncResult>;
   removeCloudOrgPlugin: (pluginId: string) => Promise<AsyncResult>;
@@ -72,6 +79,10 @@ type BuiltInMarketplaceRow = {
 
 type MarketplaceRow = MarketplacePackageRow | BuiltInMarketplaceRow;
 
+export function shouldShowMarketplaceRows(isSignedIn: boolean, activeOrgId: string) {
+  return isSignedIn && activeOrgId.trim().length > 0;
+}
+
 export type CloudMarketplacesViewProps = {
   extensions: DenSettingsExtensionsStore;
   embedded?: boolean;
@@ -92,11 +103,39 @@ function pluginCounts(plugin: DenOrgPlugin) {
 }
 
 function pluginComposition(plugin: DenOrgPlugin) {
-  return Object.entries(plugin.componentCounts).flatMap(([type, count]) => {
+  const componentEntries = Object.entries(plugin.componentCounts).flatMap(([type, count]) => {
     if (count <= 0) return [];
     const label = type === "mcp" ? "MCP" : type;
     return [{ count, label, type }];
   });
+  if (componentEntries.length > 0) return componentEntries;
+
+  const manifestResources = plugin.extension?.manifest?.resources ?? [];
+  const counts = manifestResources.reduce((accumulator, resource) => {
+    accumulator.set(resource.type, (accumulator.get(resource.type) ?? 0) + 1);
+    return accumulator;
+  }, new Map<string, number>());
+  return [...counts.entries()].map(([type, count]) => ({
+    count,
+    label: type === "mcp" ? "MCP" : type,
+    type,
+  }));
+}
+
+function isCloudBuiltInPlugin(plugin: DenOrgPlugin) {
+  return plugin.extension?.sourceFormat === "openwork-builtin";
+}
+
+function pluginManifestSearchText(plugin: DenOrgPlugin) {
+  const manifest = plugin.extension?.manifest;
+  if (!manifest) return "";
+  return [
+    manifest.name,
+    manifest.description,
+    manifest.setup?.instructions ?? "",
+    ...(manifest.resources.map((resource) => `${resource.id} ${resource.label ?? ""} ${resource.description ?? ""}`)),
+    ...(manifest.contributions?.map((contribution) => `${contribution.ref ?? ""} ${contribution.label ?? ""}`) ?? []),
+  ].join(" ");
 }
 
 function pluginStatus(imported: CloudImportedPlugin | null, plugin: DenOrgPlugin): MarketplacePackageStatus {
@@ -150,13 +189,35 @@ export function CloudMarketplacesView({
   const [statusFilter, setStatusFilter] = React.useState<MarketplaceStatusFilter>("all");
   const [marketplaceFilter, setMarketplaceFilter] = React.useState("all");
   const [detailRow, setDetailRow] = React.useState<MarketplaceRow | null>(null);
+  const [updateAllProgress, setUpdateAllProgress] = React.useState<{ current: number; total: number } | null>(null);
   const [resolvedPlugins, setResolvedPlugins] = React.useState<Record<string, DenOrgPluginResolved>>({});
   const [detailLoadingId, setDetailLoadingId] = React.useState<string | null>(null);
   const [detailError, setDetailError] = React.useState<string | null>(null);
+  const [highlightPluginName, setHighlightPluginName] = React.useState<string | null>(null);
   const activeOrgId = activeOrg?.id ?? "";
+  const canShowRows = shouldShowMarketplaceRows(isSignedIn, activeOrgId);
+
+  // Listen for "open marketplace plugin" requests from notifications.
+  React.useEffect(() => {
+    const pending = drainPendingMarketplacePlugin();
+    if (pending) {
+      setSearch(pending);
+      setHighlightPluginName(pending);
+    }
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<OpenMarketplacePluginDetail>).detail;
+      if (detail?.pluginName) {
+        setSearch(detail.pluginName);
+        setHighlightPluginName(detail.pluginName);
+      }
+    };
+    window.addEventListener(openMarketplacePluginEvent, handler);
+    return () => window.removeEventListener(openMarketplacePluginEvent, handler);
+  }, []);
 
   const marketplaces = extensions.cloudOrgMarketplaces();
   const importedPlugins = extensions.importedCloudPlugins();
+  const pendingChanges = extensions.pendingCloudPluginChanges();
   const extensionItemsByBuiltInId = React.useMemo(() => new Map(
     extensionItems.flatMap((item) => item.builtInEntry ? [[item.builtInEntry.id ?? item.builtInEntry.serverName ?? item.builtInEntry.name, item] as const] : []),
   ), [extensionItems]);
@@ -170,7 +231,9 @@ export function CloudMarketplacesView({
       const composition = pluginComposition(plugin);
       const counts = pluginCounts(plugin);
       const item = extensionItemsByPluginId.get(plugin.id);
-      const status = item?.installState ?? pluginStatus(imported, plugin);
+      const status: MarketplacePackageStatus = imported && pendingChanges[plugin.id] === "modified" && !isCloudBuiltInPlugin(plugin)
+        ? "update_available"
+        : item?.installState ?? (isCloudBuiltInPlugin(plugin) ? "installed" : pluginStatus(imported, plugin));
       return {
         source: "cloud",
         marketplaceId: marketplace.marketplace.id,
@@ -184,12 +247,13 @@ export function CloudMarketplacesView({
           plugin.name,
           plugin.description ?? "",
           marketplace.marketplace.name,
+          pluginManifestSearchText(plugin),
           ...counts,
           ...(imported?.files.map((file) => `${file.title} ${file.objectType} ${file.path}`) ?? []),
         ].join(" ").toLowerCase(),
       };
     }));
-  }, [extensionItemsByPluginId, importedPlugins, marketplaces]);
+  }, [extensionItemsByPluginId, importedPlugins, marketplaces, pendingChanges]);
 
   const builtInRows = React.useMemo<BuiltInMarketplaceRow[]>(() => {
     return builtInEntries.map((entry) => {
@@ -215,7 +279,7 @@ export function CloudMarketplacesView({
     });
   }, [builtInEntries, enablementContext, extensionItemsByBuiltInId, isBuiltInConnected]);
 
-  const rows = React.useMemo<MarketplaceRow[]>(() => [...builtInRows, ...cloudRows], [builtInRows, cloudRows]);
+  const rows = React.useMemo<MarketplaceRow[]>(() => canShowRows ? [...builtInRows, ...cloudRows] : [], [builtInRows, canShowRows, cloudRows]);
 
   React.useEffect(() => {
     if (rows.length > 0) lastRowsRef.current = rows;
@@ -224,11 +288,11 @@ export function CloudMarketplacesView({
   const displayRows = rows.length > 0 ? rows : busy ? lastRowsRef.current : rows;
 
   const marketplaceOptions = React.useMemo(
-    () => [
+    () => canShowRows ? [
       ...(builtInRows.length > 0 ? [{ id: "openwork-builtins", name: "OpenWork Built-ins" }] : []),
       ...marketplaces.map((marketplace) => ({ id: marketplace.marketplace.id, name: marketplace.marketplace.name })),
-    ],
-    [builtInRows.length, marketplaces],
+    ] : [],
+    [builtInRows.length, canShowRows, marketplaces],
   );
 
   const visibleRows = React.useMemo(() => {
@@ -316,6 +380,7 @@ export function CloudMarketplacesView({
         const result = await extensions.importCloudOrgPlugin(marketplaceId, plugin);
         if (!result.ok) throw new Error(result.message);
         toast.success(result.message);
+        setDetailRow(null);
       } catch (error) {
         setActionError(error instanceof Error ? error.message : `Failed to add ${plugin.name}.`);
       } finally {
@@ -336,6 +401,7 @@ export function CloudMarketplacesView({
         const result = await extensions.removeCloudOrgPlugin(pluginId);
         if (!result.ok) throw new Error(result.message);
         toast.success(result.message);
+        setDetailRow(null);
       } catch (error) {
         setActionError(error instanceof Error ? error.message : `Failed to remove ${pluginName}.`);
       } finally {
@@ -344,6 +410,37 @@ export function CloudMarketplacesView({
     },
     [actionId, extensions],
   );
+
+  const updatableRows = React.useMemo(
+    () => cloudRows.filter((row) => row.status === "update_available" && !isCloudBuiltInPlugin(row.plugin)),
+    [cloudRows],
+  );
+
+  const removedUpstreamPlugins = React.useMemo(
+    () => Object.values(importedPlugins).filter((plugin) => pendingChanges[plugin.pluginId] === "removed"),
+    [importedPlugins, pendingChanges],
+  );
+
+  const updateAll = React.useCallback(async () => {
+    if (actionId || updateAllProgress) return;
+
+    setActionError(null);
+    const targets = [...updatableRows];
+    let failed = 0;
+    // Sequential on purpose: avoid hammering the install routes.
+    for (let index = 0; index < targets.length; index += 1) {
+      const target = targets[index];
+      setUpdateAllProgress({ current: index + 1, total: targets.length });
+      const result = await extensions.importCloudOrgPlugin(target.marketplaceId, target.plugin);
+      if (!result.ok) failed += 1;
+    }
+    setUpdateAllProgress(null);
+    if (failed > 0) {
+      setActionError(`Failed to update ${failed} extension${failed === 1 ? "" : "s"}.`);
+    } else if (targets.length > 0) {
+      toast.success(`Updated ${targets.length} extension${targets.length === 1 ? "" : "s"}.`);
+    }
+  }, [actionId, extensions, updatableRows, updateAllProgress]);
 
   const content = (
     <SettingsSection>
@@ -355,9 +452,21 @@ export function CloudMarketplacesView({
           </SettingsSectionHeaderDescription>
         </SettingsSectionHeaderContent>
         <SettingsSectionHeaderActions>
+          {updatableRows.length >= 2 ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy || Boolean(actionId) || Boolean(updateAllProgress)}
+              onClick={() => void updateAll()}
+            >
+              {updateAllProgress
+                ? t("extensions.update_all_progress", { current: updateAllProgress.current, total: updateAllProgress.total })
+                : t("extensions.update_all_button")}
+            </Button>
+          ) : null}
           <RefreshButton
             busy={busy}
-            disabled={busy || !activeOrgId}
+            disabled={busy || !canShowRows}
             onRefresh={refresh}
           >
             {t("den.refresh")}
@@ -368,7 +477,7 @@ export function CloudMarketplacesView({
       {!isSignedIn ? (
         <SettingsNotice>
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <span>Sign in to OpenWork Cloud to browse organization marketplace extensions. Built-ins are still available.</span>
+            <span>You can use OpenWork without an account. Sign in to OpenWork Cloud to load the Marketplace, including OpenWork's built-in extensions and any organization marketplaces.</span>
             <Button size="sm" onClick={onOpenAccount}>
               {t("skills.share_team_sign_in")}
             </Button>
@@ -383,6 +492,22 @@ export function CloudMarketplacesView({
       {busy ? (
         <SettingsNotice>Loading marketplace extensions...</SettingsNotice>
       ) : null}
+
+      {removedUpstreamPlugins.map((plugin) => (
+        <SettingsNotice key={plugin.pluginId}>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <span>{t("extensions.removed_upstream_notice", { name: plugin.name })}</span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={Boolean(actionId)}
+              onClick={() => void removePlugin(plugin.pluginId, plugin.name)}
+            >
+              {actionId === plugin.pluginId ? "Working..." : t("extensions.remove_from_workspace_button")}
+            </Button>
+          </div>
+        </SettingsNotice>
+      ))}
 
       <div className="space-y-3">
         <SettingsListSearchInput
@@ -426,7 +551,7 @@ export function CloudMarketplacesView({
 
       {!busy && displayRows.length === 0 ? (
         <SettingsListEmptyState>
-          {activeOrgId ? "No marketplace extensions are available yet." : "Choose an organization to view marketplace extensions."}
+          {!isSignedIn ? "Sign in to view marketplace extensions." : activeOrgId ? "No marketplace extensions are available yet." : "Choose an organization to view marketplace extensions."}
         </SettingsListEmptyState>
       ) : null}
 
@@ -436,16 +561,22 @@ export function CloudMarketplacesView({
 
       {visibleRows.length > 0 ? (
         <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,20rem),1fr))] gap-3">
-          {visibleRows.map((row) => (
-            <MarketplaceCard
-              key={row.source === "cloud" ? `${row.marketplaceId}:${row.plugin.id}` : `${row.marketplaceId}:${row.entry.id ?? row.entry.name}`}
-              actionId={actionId}
-              row={row}
-              onOpenDetail={setDetailRow}
-              builtInDisabled={builtInExtensionsDisabled}
-              builtInConnectingName={builtInConnectingName}
-            />
-          ))}
+          {visibleRows.map((row) => {
+            const pluginName = row.source === "cloud" ? row.plugin.name : row.entry.name;
+            const isHighlighted = highlightPluginName != null && pluginName === highlightPluginName;
+            return (
+              <MarketplaceCard
+                key={row.source === "cloud" ? `${row.marketplaceId}:${row.plugin.id}` : `${row.marketplaceId}:${row.entry.id ?? row.entry.name}`}
+                actionId={actionId}
+                row={row}
+                onOpenDetail={setDetailRow}
+                onUpdatePlugin={importPlugin}
+                builtInDisabled={builtInExtensionsDisabled}
+                builtInConnectingName={builtInConnectingName}
+                highlighted={isHighlighted}
+              />
+            );
+          })}
         </div>
       ) : null}
 
@@ -496,45 +627,77 @@ function MarketplaceCard(props: {
   actionId: string | null;
   row: MarketplaceRow;
   onOpenDetail: (row: MarketplaceRow) => void;
+  onUpdatePlugin: (marketplaceId: string | null, plugin: DenOrgPlugin) => void | Promise<void>;
   builtInDisabled: boolean;
   builtInConnectingName: string | null;
+  highlighted?: boolean;
 }) {
-  const { actionId, row, onOpenDetail } = props;
+  const { actionId, row, onOpenDetail, onUpdatePlugin } = props;
+  const highlightRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (props.highlighted && highlightRef.current) {
+      highlightRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [props.highlighted]);
+
+  const highlightClass = props.highlighted
+    ? "ring-2 ring-primary ring-offset-2 ring-offset-dls-background rounded-2xl transition-shadow"
+    : "";
 
   if (row.source === "built-in") {
     const actionBusy = props.builtInConnectingName === row.entry.name;
     return (
-      <ExtensionCard
-        name={row.entry.name}
-        description={row.entry.description}
-        iconSlug={row.entry.iconSlug}
-        iconSrc={row.entry.iconSrc}
-        kind={row.entry.kind ?? "extension"}
-        preview={row.entry.preview}
-        connected={row.active}
-        connectedLabel={row.entry.defaultEnabled ? "Ready" : "Active"}
-        connecting={actionBusy}
-        disabled={props.builtInDisabled}
-        disabledReason={props.builtInDisabled ? "Disabled by organization" : null}
-        actionLabel={row.active ? "Manage" : "View setup"}
-        onClick={() => onOpenDetail(row)}
-      />
+      <div ref={highlightRef} className={highlightClass}>
+        <ExtensionCard
+          name={row.entry.name}
+          description={row.entry.description}
+          iconSlug={row.entry.iconSlug}
+          iconSrc={row.entry.iconSrc}
+          kind={row.entry.kind ?? "extension"}
+          preview={row.entry.preview}
+          connected={row.active}
+          connectedLabel={row.entry.defaultEnabled ? "Ready" : "Active"}
+          connecting={actionBusy}
+          disabled={props.builtInDisabled}
+          disabledReason={props.builtInDisabled ? "Disabled by organization" : null}
+          actionLabel={row.active ? "Manage" : "View setup"}
+          onClick={() => onOpenDetail(row)}
+        />
+      </div>
     );
   }
 
   const actionBusy = actionId === row.plugin.id;
+  const manifest = row.plugin.extension?.manifest;
+  const cloudBuiltIn = isCloudBuiltInPlugin(row.plugin);
+  const updateAvailable = !cloudBuiltIn && row.status === "update_available";
 
   return (
-    <ExtensionCard
-      name={row.plugin.name}
-      description={row.plugin.description || `Marketplace extension from ${row.marketplaceName}.`}
-      kind="extension"
-      connected={Boolean(row.imported)}
-      connectedLabel="Installed"
-      connecting={actionBusy}
-      actionLabel={actionBusy ? "Working..." : actionLabelForStatus(row.status)}
-      onClick={() => onOpenDetail(row)}
-    />
+    <div ref={highlightRef} className={`flex flex-col gap-2 ${highlightClass}`}>
+      <ExtensionCard
+        name={row.plugin.name}
+        description={row.plugin.description || `Marketplace extension from ${row.marketplaceName}.`}
+        iconSlug={manifest?.icon?.simpleIconSlug}
+        iconSrc={manifest?.icon?.src}
+        kind="extension"
+        connected={cloudBuiltIn || Boolean(row.imported)}
+        connectedLabel={cloudBuiltIn ? "Built-in" : updateAvailable ? t("extensions.update_available") : "Installed"}
+        connecting={actionBusy}
+        actionLabel={cloudBuiltIn ? "View details" : actionBusy ? "Working..." : actionLabelForStatus(row.status)}
+        onClick={() => onOpenDetail(row)}
+      />
+      {updateAvailable ? (
+        <Button
+          size="xs"
+          variant="secondary"
+          disabled={Boolean(actionId)}
+          onClick={() => void onUpdatePlugin(row.marketplaceId, row.plugin)}
+        >
+          {actionBusy ? t("extensions.updating") : t("extensions.update_button")}
+        </Button>
+      ) : null}
+    </div>
   );
 }
 
@@ -590,7 +753,9 @@ function MarketplacePackageDetailModal(props: {
 }) {
   const { actionId, row, resolved, resolving, resolveError, onClose, onImportPlugin, onRemovePlugin } = props;
   const actionBusy = actionId === row.plugin.id;
-  const canAddOrUpdate = row.status === "available" || row.status === "update_available";
+  const cloudBuiltIn = isCloudBuiltInPlugin(row.plugin);
+  const manifest = row.plugin.extension?.manifest;
+  const canAddOrUpdate = !cloudBuiltIn && (row.status === "available" || row.status === "update_available");
 
   return (
     <ExtensionDetailModal
@@ -598,20 +763,25 @@ function MarketplacePackageDetailModal(props: {
       onClose={onClose}
       name={row.plugin.name}
       description={row.plugin.description || "No description provided."}
+      iconSlug={manifest?.icon?.simpleIconSlug}
+      iconSrc={manifest?.icon?.src}
       kind="extension"
-      connected={Boolean(row.imported)}
-      connectedLabel="Installed"
+      connected={cloudBuiltIn || Boolean(row.imported)}
+      connectedLabel={cloudBuiltIn ? "Built-in" : "Installed"}
       connecting={actionBusy}
       connectLabel={row.status === "update_available" ? "Update" : "Add"}
       connectingLabel={row.status === "update_available" ? "Updating..." : "Adding..."}
       uninstallLabel="Remove"
       showEnablementCard={false}
+      setupInstructions={manifest?.setup?.instructions}
+      resourceLabels={manifest?.resources.map((resource) => resource.label ?? resource.id) ?? []}
+      contributionLabels={manifest?.contributions?.map((contribution) => contribution.label ?? contribution.ref ?? contribution.type) ?? []}
       onConnect={canAddOrUpdate ? () => void onImportPlugin(row.marketplaceId, row.plugin) : undefined}
-      onUninstall={row.imported ? () => void onRemovePlugin(row.plugin.id, row.plugin.name) : undefined}
+      onUninstall={!cloudBuiltIn && row.imported ? () => void onRemovePlugin(row.plugin.id, row.plugin.name) : undefined}
       configSlot={(
         <div className="space-y-4">
           <div className="flex flex-wrap gap-2">
-            <SettingsPill className={statusClass(row.status)}>{statusLabel(row.status)}</SettingsPill>
+            <SettingsPill className={statusClass(row.status)}>{cloudBuiltIn ? "Built-in" : statusLabel(row.status)}</SettingsPill>
             <SettingsPill>{row.marketplaceName}</SettingsPill>
             {row.counts.map((label) => <SettingsPill key={label}>{label}</SettingsPill>)}
           </div>

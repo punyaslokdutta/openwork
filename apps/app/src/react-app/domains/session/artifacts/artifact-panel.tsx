@@ -1,16 +1,18 @@
 /** @jsxImportSource react */
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Download, ExternalLink, X } from "lucide-react";
+import { Download, ExternalLink, FolderOpen, X } from "lucide-react";
 
 import type { OpenworkServerClient } from "@/app/lib/openwork-server";
-import { openDesktopPath } from "@/app/lib/desktop";
+import { getDesktopFileIcon, openDesktopPath, revealDesktopItemInDir } from "@/app/lib/desktop";
+import { isElectronRuntime } from "@/app/utils";
 import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/sonner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatFileSize } from "@/lib/utils";
 import { type ArtifactPanelTab, usePanelTabStore } from "../panel/panel-tab-store";
 import { isCollectibleArtifactTarget, type BinaryData, type Data, type OpenTarget, type TextData } from "./open-target";
-import { HTMLPreview, ImagePreview, MarkdownPreview, PlainText, PreviewError, PreviewLoading, PreviewUnavailable } from "./preview";
+import { HTMLPreview, ImagePreview, MarkdownPreview, PdfPreview, PlainText, PreviewError, PreviewLoading, PreviewUnavailable } from "./preview";
 
 const ArtifactTextEditor = lazy(() =>
   import("./artifact-text-editor").then((module) => ({ default: module.ArtifactTextEditor })),
@@ -85,6 +87,14 @@ function ArtifactPanelView({ client, workspaceId, workspaceRoot, isRemoteWorkspa
   const isDirectTextEdit = isTextContent(target) && target.preview === "markdown";
   const externalPath = useMemo(() => target.kind === "file" ? absoluteWorkspacePath(workspaceRoot, target.value) : target.value, [target.kind, target.value, workspaceRoot]);
 
+  const { data: fileIcon } = useQuery<string | null>({
+    queryKey: ["desktop-file-icon", externalPath] as const,
+    queryFn: async () => getDesktopFileIcon(externalPath, "small"),
+    enabled: target.kind === "file" && !isRemoteWorkspace && isElectronRuntime(),
+    staleTime: Infinity,
+    gcTime: 5 * 60 * 1000,
+  });
+
   const { data, error, isError, isLoading } = useQuery<ArtifactQueryState>({
     queryKey: ["artifact-panel", workspaceId, target.id] as const,
     queryFn: async () => {
@@ -119,12 +129,13 @@ function ArtifactPanelView({ client, workspaceId, workspaceRoot, isRemoteWorkspa
       return;
     }
 
-    const url = URL.createObjectURL(new Blob([data.data], { type: data.contentType ?? "application/octet-stream" }));
+    const fallbackType = target.preview === "pdf" ? "application/pdf" : "application/octet-stream";
+    const url = URL.createObjectURL(new Blob([data.data], { type: data.contentType ?? fallbackType }));
 
     setBinaryObjectUrl(url);
 
     return () => URL.revokeObjectURL(url);
-  }, [data]);
+  }, [data, target.preview]);
 
   useEffect(() => {
     setEditing(false);
@@ -186,12 +197,25 @@ function ArtifactPanelView({ client, workspaceId, workspaceRoot, isRemoteWorkspa
       return;
     }
     else if (!isRemoteWorkspace) {
-      void openDesktopPath(externalPath);
+      try {
+        await openDesktopPath(externalPath);
+      } catch (cause) {
+        toast.error(cause instanceof Error ? cause.message : "Could not open this file.");
+      }
 
       return;
     }
 
     await download();
+  };
+
+  const revealExternal = async () => {
+    if (target.kind !== "file" || isRemoteWorkspace) return;
+    try {
+      await revealDesktopItemInDir(externalPath);
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "Could not show this file in your file manager.");
+    }
   };
 
   const save = () => {
@@ -225,13 +249,17 @@ function ArtifactPanelView({ client, workspaceId, workspaceRoot, isRemoteWorkspa
       <div className="shrink-0 border-b border-border bg-background mac:bg-background/80 mac:backdrop-blur-2xl mac:backdrop-saturate-150">
         <div className="flex h-10 items-center gap-2 pe-2 ps-4">
           <div className="min-w-0 flex-1 flex items-center gap-1.5">
-            <h3 className="text-sm font-medium text-foreground">
-              <span className="truncate">{target.name}</span>
+            {fileIcon ? (
+              <img src={fileIcon} alt="" className="h-4 w-4 shrink-0 object-contain" />
+            ) : null}
+            <h3 className="min-w-0 truncate text-sm font-medium text-foreground">
+              {target.name}
             </h3>
-            <span className="truncate text-xs text-muted-foreground">
+            <span className="shrink-0 text-xs text-muted-foreground">
               {target.exists === false ? "missing" : target.size !== undefined ? `${formatFileSize(target.size)}` : ""}
             </span>
           </div>
+          <div className="flex shrink-0 items-center gap-2">
           {isTextContent(target) && data?.kind === "text" ? (
             editing || isDirectTextEdit ? (
               <>
@@ -287,6 +315,18 @@ function ArtifactPanelView({ client, workspaceId, workspaceRoot, isRemoteWorkspa
               <TooltipContent>Download artifact</TooltipContent>
             </Tooltip>
           ) : null}
+          {target.kind === "file" && !isRemoteWorkspace ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={(
+                  <Button variant="ghost" size="icon-sm" onClick={() => void revealExternal()} aria-label="Show in folder">
+                    <FolderOpen />
+                  </Button>
+                )}
+              />
+              <TooltipContent>Show in folder</TooltipContent>
+            </Tooltip>
+          ) : null}
           <Tooltip>
             <TooltipTrigger
               render={(
@@ -307,6 +347,7 @@ function ArtifactPanelView({ client, workspaceId, workspaceRoot, isRemoteWorkspa
             />
             <TooltipContent>Close artifact</TooltipContent>
           </Tooltip>
+          </div>
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-hidden">
@@ -329,7 +370,9 @@ function ArtifactPanelView({ client, workspaceId, workspaceRoot, isRemoteWorkspa
           <HTMLPreview type="text" title={target.name} content={data.data} />
         ) : target.preview === "image" && data?.kind === "binary" && binaryObjectUrl ? (
           <ImagePreview src={binaryObjectUrl} alt={target.name} />
-        ) : data?.kind === "binary" && binaryObjectUrl && (target.preview === "pdf" || target.preview === "html") ? (
+        ) : target.preview === "pdf" && data?.kind === "binary" && binaryObjectUrl ? (
+          <PdfPreview url={binaryObjectUrl} title={target.name} />
+        ) : data?.kind === "binary" && binaryObjectUrl && target.preview === "html" ? (
           <HTMLPreview type="binary" title={target.name} url={binaryObjectUrl} />
         ) : data?.kind === "text" ? (
           <PlainText content={data.data} />
@@ -369,4 +412,3 @@ function SheetEditor({ className, ...props }: SheetEditorProps) {
     </Suspense>
   );
 }
-

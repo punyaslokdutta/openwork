@@ -1,20 +1,34 @@
 /** @jsxImportSource react */
 
-import { useEffect, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 
-import { readDenBootstrapConfig, readDenSettings } from "../../app/lib/den";
-import { denSettingsChangedEvent, denSessionUpdatedEvent } from "../../app/lib/den-session-events";
+import { captureAnalyticsEvent, initAnalytics } from "../../app/lib/analytics";
+import {
+  createDenClient,
+  readDenBootstrapConfig,
+  readDenSettings,
+} from "../../app/lib/den";
+import { exchangeHandoffAndSignIn } from "../../app/lib/den-handoff";
+import {
+  denSettingsChangedEvent,
+  denSessionUpdatedEvent,
+} from "../../app/lib/den-session-events";
 import { useDenAuth } from "../domains/cloud/den-auth-provider";
 import { ForcedSigninPage } from "../domains/cloud/forced-signin-page";
 import { OrgOnboardingPage } from "../domains/cloud/org-onboarding-page";
-import { NewProvidersToast } from "./new-providers-toast";
+import { NewProvidersListener } from "./new-providers-listener";
 import { useDesktopFontZoomBehavior } from "./font-zoom";
 import { LoadingOverlay } from "./loading-overlay";
 import { DevProfiler, DevProfilerOverlay } from "./dev-profiler";
 import { ReactRenderWatchdogOverlay } from "./react-render-watchdog-overlay";
 import { AppMenuProvider } from "./app-menu";
-import { OpenworkControlProvider, OpenworkRouteControlActions } from "./control/control-provider";
+import {
+  OpenworkControlProvider,
+  OpenworkRouteControlActions,
+  useControlAction,
+  type OpenworkControlAction,
+} from "./control/control-provider";
 import { SessionRoute } from "./session-route";
 import { SettingsRoute } from "./settings-route";
 import { ShellConfigProvider } from "./shell-config";
@@ -66,6 +80,7 @@ function DenSigninGate({ children }: DenSigninGateProps) {
     const onSignin = path === "/signin" || path.startsWith("/signin/");
 
     const onOnboarding = path === "/onboarding" || path.startsWith("/onboarding/");
+    const hasPreparedBootstrap = Boolean(readDenBootstrapConfig().prepared);
 
     if (requireSignin) {
       if (!denAuth.isSignedIn && !onSignin) {
@@ -76,10 +91,12 @@ function DenSigninGate({ children }: DenSigninGateProps) {
       }
     } else if (onSignin) {
       navigate("/session", { replace: true });
+    } else if (!denAuth.isSignedIn && hasPreparedBootstrap && !onOnboarding) {
+      navigate("/onboarding", { replace: true });
     }
 
     // If on /onboarding but not signed in, bounce to signin or session
-    if (onOnboarding && !denAuth.isSignedIn) {
+    if (onOnboarding && !denAuth.isSignedIn && !hasPreparedBootstrap) {
       navigate(requireSignin ? "/signin" : "/session", { replace: true });
     }
   }, [
@@ -122,8 +139,98 @@ function DenSigninGate({ children }: DenSigninGateProps) {
   return <>{children}</>;
 }
 
+/**
+ * Control actions for cloud auth. Placed inside OpenworkControlProvider so
+ * the actions are available on every route (including /welcome and /signin).
+ */
+function DenAuthControlActions() {
+  const denAuth = useDenAuth();
+
+  const exchangeGrantAction = useMemo<OpenworkControlAction>(() => ({
+    id: "auth.exchange-grant",
+    label: "Sign in with a handoff grant",
+    description: "Exchange a desktop handoff grant string to sign in without the browser flow.",
+    sideEffect: "mutation",
+    requiresArgs: true,
+    args: [
+      { name: "grant", type: "string", required: true, description: "The raw handoff grant string." },
+      { name: "baseUrl", type: "string", required: false, description: "Optional Den base URL." },
+    ],
+    execute: async (args) => {
+      const { grant, baseUrl: argBaseUrl } = (args ?? {}) as { grant?: string; baseUrl?: string };
+      if (!grant?.trim()) return { ok: false, error: "grant is required" };
+      const settings = readDenSettings();
+      const targetBaseUrl = argBaseUrl?.trim() || settings.baseUrl;
+      const client = createDenClient({ baseUrl: targetBaseUrl, apiBaseUrl: settings.apiBaseUrl });
+      const result = await exchangeHandoffAndSignIn(grant.trim(), {
+        baseUrl: targetBaseUrl,
+        client,
+        fallbackErrorMessage: "No token returned",
+      });
+      if (!result.ok) return { ok: false, error: result.error };
+      return { email: result.exchange.user?.email };
+    },
+  }), []);
+  useControlAction(exchangeGrantAction);
+
+  const authStatusAction = useMemo<OpenworkControlAction>(() => ({
+    id: "auth.status",
+    label: "Get auth status",
+    description: "Return the current cloud sign-in status and user.",
+    sideEffect: "none",
+    execute: () => ({
+      status: denAuth.status,
+      user: denAuth.user ? { email: denAuth.user.email, name: denAuth.user.name } : null,
+    }),
+  }), [denAuth.status, denAuth.user]);
+  useControlAction(authStatusAction);
+
+  return null;
+}
+
+/**
+ * Control action for eval automation: inject brand theme (logo, accent color)
+ * via the dev-only desktop config bridge. Placed inside OpenworkControlProvider.
+ */
+function BrandThemeControlActions() {
+  const applyAction = useMemo<OpenworkControlAction | null>(() => {
+    if (!import.meta.env.DEV) return null;
+    return {
+      id: "eval.brand_theme.apply",
+      label: "Apply brand theme override",
+      description: "Inject brand theme (logo, accent color) via desktop config for eval testing.",
+      sideEffect: "mutation",
+      args: [
+        { name: "brandLogoUrl", type: "string", description: "Logo URL" },
+        { name: "brandAccentColor", type: "string", description: "Radix color family" },
+      ],
+      execute: (args) => {
+        const bridge = (window as unknown as Record<string, unknown>).__openworkApplyDesktopConfig;
+        if (typeof bridge !== "function") {
+          return { ok: false, error: "Desktop config bridge not available (dev mode only)." };
+        }
+        bridge(args);
+        return { applied: args };
+      },
+    };
+  }, []);
+  useControlAction(applyAction);
+
+  return null;
+}
+
+let appOpenedCaptured = false;
+
 export function AppRoot() {
   useDesktopFontZoomBehavior();
+
+  // Module-level dedupe keeps StrictMode double-mounts from double-counting.
+  useEffect(() => {
+    if (appOpenedCaptured) return;
+    appOpenedCaptured = true;
+    initAnalytics();
+    captureAnalyticsEvent("app_opened", {});
+  }, []);
 
   return (
     <>
@@ -132,6 +239,8 @@ export function AppRoot() {
         <AppMenuProvider>
         <OpenworkControlProvider>
           <OpenworkRouteControlActions />
+          <DenAuthControlActions />
+          <BrandThemeControlActions />
           <DenSigninGate>
             <Routes>
               <Route
@@ -158,6 +267,7 @@ export function AppRoot() {
                   </DevProfiler>
                 }
               />
+
               <Route
                 path="/session"
                 element={
@@ -226,7 +336,7 @@ export function AppRoot() {
         self-renders for every real user-visible commit, masking the
         true app-level signal.
       */}
-      <NewProvidersToast />
+      <NewProvidersListener />
       <DevProfilerOverlay />
       <ReactRenderWatchdogOverlay />
     </>

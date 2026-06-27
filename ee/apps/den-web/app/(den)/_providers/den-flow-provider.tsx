@@ -7,7 +7,6 @@ import {
   DEFAULT_WORKER_NAME,
   LAST_WORKER_STORAGE_KEY,
   ONBOARDING_INTENT_STORAGE_KEY,
-  OPENWORK_APP_CONNECT_BASE_URL,
   PENDING_SOCIAL_SIGNUP_STORAGE_KEY,
   WORKER_STATUS_POLL_MS,
   type AuthMethod,
@@ -47,15 +46,19 @@ import {
   identifyPosthogUser,
   isWorkerLaunch,
   listItemToWorker,
+  normalizeAuthIntentParam,
   normalizeAuthModeParam,
+  PENDING_AUTH_INTENT_STORAGE_KEY,
   parseWorkspaceIdFromUrl,
   requestJson,
   resetPosthogUser,
   resolveOpenworkWorkspaceUrl,
   trackPosthogEvent
 } from "../_lib/den-flow";
+import { EMPTY_RUNTIME_CONFIG, getRuntimeConfig, type DenWebRuntimeConfig } from "../_lib/runtime-config";
 import {
   PENDING_ORG_INVITATION_STORAGE_KEY,
+  getInferenceRoute,
   getJoinOrgRoute,
   getOrgDashboardRoute,
   parseOrgListPayload,
@@ -84,6 +87,7 @@ type DenFlowContextValue = {
   desktopRedirectUrl: string | null;
   desktopRedirectBusy: boolean;
   showAuthFeedback: boolean;
+  continueSignInWithEmail: () => Promise<boolean>;
   submitAuth: (event: FormEvent<HTMLFormElement>) => Promise<AuthNavigationResult>;
   submitVerificationCode: (event: FormEvent<HTMLFormElement>) => Promise<AuthNavigationResult>;
   resendVerificationCode: () => Promise<void>;
@@ -126,6 +130,7 @@ type DenFlowContextValue = {
   runtimeUpgradeBusy: boolean;
   copiedField: string | null;
   events: LaunchEvent[];
+  runtimeConfig: DenWebRuntimeConfig;
   openworkDeepLink: string | null;
   openworkAppConnectUrl: string | null;
   hasWorkspaceScopedUrl: boolean;
@@ -155,6 +160,19 @@ function getPendingOrgInvitationId() {
 
   const invitationId = window.sessionStorage.getItem(PENDING_ORG_INVITATION_STORAGE_KEY)?.trim() ?? "";
   return invitationId || null;
+}
+
+function getPendingAuthIntent() {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  return normalizeAuthIntentParam(window.sessionStorage.getItem(PENDING_AUTH_INTENT_STORAGE_KEY));
+}
+
+function clearPendingAuthIntent() {
+  if (typeof window === "undefined") return;
+  window.sessionStorage.removeItem(PENDING_AUTH_INTENT_STORAGE_KEY);
 }
 
 export function DenFlowProvider({ children }: { children: ReactNode }) {
@@ -215,6 +233,7 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
   const [runtimeBusy, setRuntimeBusy] = useState(false);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [runtimeUpgradeBusy, setRuntimeUpgradeBusy] = useState(false);
+  const [runtimeConfig, setRuntimeConfig] = useState<DenWebRuntimeConfig>(EMPTY_RUNTIME_CONFIG);
 
   const [onboardingIntent, setOnboardingIntent] = useState<OnboardingIntent | null>(null);
   const onboardingAutoLaunchKeyRef = useRef<string | null>(null);
@@ -238,7 +257,7 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
     activeWorker?.workerName ?? null
   );
   const openworkAppConnectUrl = buildOpenworkAppConnectUrl(
-    OPENWORK_APP_CONNECT_BASE_URL,
+    runtimeConfig.openworkAppConnectUrl,
     openworkConnectUrl,
     preferredOpenworkToken,
     activeWorker?.workerId ?? null,
@@ -365,6 +384,38 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
     nextUrl.searchParams.set("loginHint", trimmedEmail);
     window.location.assign(nextUrl.toString());
     return true;
+  }
+
+  async function continueSignInWithEmail() {
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail) {
+      setAuthError("Enter your email to continue.");
+      return false;
+    }
+
+    setAuthBusy(true);
+    setAuthError(null);
+    setAuthInfo("Checking your workspace sign-in settings...");
+    trackPosthogEvent("den_auth_submitted", {
+      mode: "sign-in",
+      method: "email_next",
+      email_domain: getEmailDomain(trimmedEmail),
+    });
+
+    try {
+      if (await redirectToRequiredSso(trimmedEmail)) {
+        return false;
+      }
+
+      setAuthInfo("Enter your password to finish signing in.");
+      return true;
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Could not check workspace sign-in settings.");
+      setAuthInfo(getAuthInfoForMode("sign-in"));
+      return false;
+    } finally {
+      setAuthBusy(false);
+    }
   }
 
   async function finalizeEmailPasswordSignIn(
@@ -986,6 +1037,11 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
     const dashboardRoute = await resolveDashboardRoute();
 
     if (dashboardRoute) {
+      if (getPendingAuthIntent() === "models") {
+        clearPendingAuthIntent();
+        return getInferenceRoute();
+      }
+
       return dashboardRoute;
     }
 
@@ -1041,6 +1097,28 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
       const token = getToken(payload);
 
       if (authMode === "sign-up" && !token) {
+        const signInResult = await requestJson("/api/auth/sign-in/email", {
+          method: "POST",
+          body: JSON.stringify({
+            email: trimmedEmail,
+            password,
+          })
+        });
+
+        if (signInResult.response.ok) {
+          return await finalizeEmailPasswordSignIn(authMode, trimmedEmail, signInResult.payload);
+        }
+
+        if (signInResult.response.status !== 403) {
+          setAuthError(getErrorMessage(signInResult.payload, `Authentication failed with ${signInResult.response.status}.`));
+          trackPosthogEvent("den_auth_failed", {
+            mode: authMode,
+            method: "email",
+            status: signInResult.response.status
+          });
+          return null;
+        }
+
         setUser(null);
         openVerificationStep(trimmedEmail, `We emailed a 6-digit verification code to ${trimmedEmail}. Enter it below to finish creating your account.`);
         appendEvent("info", "Verification code sent", trimmedEmail);
@@ -1091,7 +1169,9 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
         }
         return;
       }
-      const callbackURL = getSocialCallbackUrl();
+      const latestRuntimeConfig = await getRuntimeConfig();
+      setRuntimeConfig(latestRuntimeConfig);
+      const callbackURL = getSocialCallbackUrl(latestRuntimeConfig.openworkAuthCallbackUrl);
       const { response, payload } = await requestJson("/api/auth/sign-in/social", {
         method: "POST",
         body: JSON.stringify({
@@ -1650,6 +1730,20 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
   }
 
   useEffect(() => {
+    let cancelled = false;
+
+    void getRuntimeConfig().then((config) => {
+      if (!cancelled) {
+        setRuntimeConfig(config);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     if (typeof window === "undefined") {
       return;
     }
@@ -1670,6 +1764,11 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
     if (invitationId) {
       window.sessionStorage.setItem(PENDING_ORG_INVITATION_STORAGE_KEY, invitationId);
     }
+
+    const requestedIntent = normalizeAuthIntentParam(params.get("intent"));
+    if (requestedIntent) {
+      window.sessionStorage.setItem(PENDING_AUTH_INTENT_STORAGE_KEY, requestedIntent);
+    }
   }, []);
 
   useEffect(() => {
@@ -1684,9 +1783,12 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
     let cancelled = false;
 
     const hydrateSession = async () => {
-      await refreshSession(true);
-      if (!cancelled) {
-        setSessionHydrated(true);
+      try {
+        await refreshSession(true);
+      } finally {
+        if (!cancelled) {
+          setSessionHydrated(true);
+        }
       }
     };
 
@@ -1920,7 +2022,13 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
     }
 
     onboardingAutoLaunchKeyRef.current = autoLaunchKey;
-    markOnboardingComplete();
+    // Launch the first worker through the canonical POST /v1/workers path;
+    // the Den API selects the configured provisioner (render/daytona/static)
+    // server-side. PR #1181 replaced this with a bare markOnboardingComplete,
+    // which let signup finish with zero workers (#1961). launchWorker marks
+    // onboarding complete itself on success; on failure onboarding stays
+    // pending so the user sees the error and can retry.
+    void launchWorker({ source: "signup_auto", workerNameOverride: onboardingIntent?.workerName ?? DEFAULT_WORKER_NAME });
   }, [billingSummary?.featureGateEnabled, billingSummary?.hasActivePlan, launchBusy, onboardingIntent?.workerName, onboardingPending, ownedWorkerCount, user?.id]);
 
   useEffect(() => {
@@ -1955,6 +2063,7 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
     desktopRedirectUrl,
     desktopRedirectBusy,
     showAuthFeedback,
+    continueSignInWithEmail,
     submitAuth,
     submitVerificationCode,
     resendVerificationCode,
@@ -1997,6 +2106,7 @@ export function DenFlowProvider({ children }: { children: ReactNode }) {
     runtimeUpgradeBusy,
     copiedField,
     events,
+    runtimeConfig,
     openworkDeepLink,
     openworkAppConnectUrl,
     hasWorkspaceScopedUrl,

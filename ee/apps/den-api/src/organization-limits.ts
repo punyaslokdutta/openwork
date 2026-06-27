@@ -18,8 +18,11 @@ type OrganizationId = typeof OrganizationTable.$inferSelect.id
 
 export type OrganizationMetadata = {
   limits: OrganizationLimits
+  seatsFreeAdditional?: number
   allowedDesktopVersions?: string[]
   requireSso?: boolean
+  brandLogoUrl?: string
+  brandAccentColor?: string
 } & Record<string, unknown>
 
 type OrganizationMetadataInput = Record<string, unknown> | string | null | undefined

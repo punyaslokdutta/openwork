@@ -6,6 +6,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
+import type { Agent } from "@opencode-ai/sdk/v2/client";
 
 import { t } from "@/i18n";
 import {
@@ -23,7 +24,7 @@ import {
   CommandShortcut,
 } from "@/components/ui/command";
 import { Button } from "@/components/ui/button";
-import { ChevronLeftIcon, FileText, Globe } from "lucide-react";
+import { BrainCircuit, Check, ChevronLeftIcon, FileText, FolderInput, Globe, Zap } from "lucide-react";
 
 export type PaletteItem = {
   id: string;
@@ -43,7 +44,7 @@ export type AccessibleTargetOption = {
   preview: string;
 };
 
-type PaletteMode = "root" | "sessions" | "accessible-items";
+type PaletteMode = "root" | "sessions" | "accessible-items" | "agents" | "groups";
 
 export type SessionOption = {
   workspaceId: string;
@@ -53,6 +54,11 @@ export type SessionOption = {
   updatedAt: number;
   searchText: string;
   isActive: boolean;
+};
+
+export type SessionGroupOption = {
+  id: string;
+  label: string;
 };
 
 function targetIcon(target: AccessibleTargetOption) {
@@ -83,6 +89,9 @@ export type CommandPaletteProps = {
   onCreateNewSession: () => void;
   /** Called when "Open settings" is chosen. Accepts an optional route to jump straight to a tab. */
   onOpenSettings: (route?: string) => void;
+  /** Optional: open the full default-model picker. */
+  onOpenModelPicker?: () => void;
+  selectedModelLabel?: string;
   /** Optional — open a URL in the user's browser. Falls back to window.open. */
   onOpenUrl?: (url: string) => void;
   /** Optional: current session servers/artifacts exposed through Cmd/Ctrl+K. */
@@ -91,6 +100,15 @@ export type CommandPaletteProps = {
   onHideAccessibleTarget?: (target: AccessibleTargetOption) => void;
   /** Optional: sessions for the second mode. */
   sessions: SessionOption[];
+  sessionGroups?: SessionGroupOption[];
+  currentSessionForGroupMove?: { title: string } | null;
+  currentSessionGroupId?: string | null;
+  onMoveCurrentSessionToGroup?: (groupId: string) => void;
+  extraItems?: PaletteItem[];
+  /** Optional: agent picker submode (Switch agent). */
+  listAgents?: () => Promise<Agent[]>;
+  selectedAgent?: string | null;
+  onSelectAgent?: (agent: string | null) => void;
 };
 
 /**
@@ -101,12 +119,30 @@ export type CommandPaletteProps = {
  */
 export function CommandPalette(props: CommandPaletteProps) {
   const [mode, setMode] = useState<PaletteMode>("root");
+  const [agents, setAgents] = useState<Agent[]>([]);
 
   useEffect(() => {
     if (!props.open) {
       setMode("root");
     }
   }, [props.open]);
+
+  // Fetch agents lazily when the submode opens so the palette stays instant.
+  const listAgents = props.listAgents;
+  useEffect(() => {
+    if (mode !== "agents" || !listAgents) return;
+    let cancelled = false;
+    void listAgents()
+      .then((next) => {
+        if (!cancelled) setAgents(next);
+      })
+      .catch(() => {
+        if (!cancelled) setAgents([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, listAgents]);
 
   const openUrl = (url: string) => {
     if (props.onOpenUrl) {
@@ -117,6 +153,8 @@ export function CommandPalette(props: CommandPaletteProps) {
   };
 
   const accessibleTargetCount = props.accessibleTargets?.length ?? 0;
+  const sessionGroupCount = props.sessionGroups?.length ?? 0;
+  const canMoveCurrentSessionToGroup = Boolean(props.currentSessionForGroupMove && props.onMoveCurrentSessionToGroup);
 
   const rootItems = useMemo<PaletteItem[]>(() => [
     {
@@ -140,6 +178,49 @@ export function CommandPalette(props: CommandPaletteProps) {
         setMode("sessions");
       },
     },
+    ...(props.onOpenModelPicker
+      ? [{
+          id: "models",
+          title: "Switch model",
+          detail: "Choose the LLM that runs your next prompts",
+          meta: props.selectedModelLabel ?? t("session.default_model"),
+          icon: <BrainCircuit className="size-4 text-primary" />,
+          searchText: "model models llm provider openai anthropic claude gpt gemini switch pick select default",
+          action: () => {
+            props.onClose();
+            props.onOpenModelPicker?.();
+          },
+        }]
+      : []),
+    ...(props.listAgents
+      ? [{
+          id: "agents",
+          title: t("session.cmd_agents_title"),
+          detail: t("session.cmd_agents_detail"),
+          meta: props.selectedAgent
+            ? props.selectedAgent.charAt(0).toUpperCase() + props.selectedAgent.slice(1)
+            : t("session.default_agent"),
+          searchText: "agent agents switch pick select default build plan",
+          action: () => {
+            setMode("agents");
+          },
+        }]
+      : []),
+    ...(canMoveCurrentSessionToGroup
+      ? [{
+          id: "move-to-group",
+          title: "Move to Group",
+          detail: props.currentSessionForGroupMove
+            ? `Add ${props.currentSessionForGroupMove.title} to an existing group`
+            : "Add the selected task to an existing group",
+          meta: sessionGroupCount > 0 ? `${sessionGroupCount.toLocaleString()} groups` : "No groups",
+          icon: <FolderInput className="size-4 text-primary" />,
+          searchText: "move to group add task session folder organize",
+          action: () => {
+            setMode("groups");
+          },
+        }]
+      : []),
     {
       id: "accessible-items",
       title: "Accessible items",
@@ -151,6 +232,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         setMode("accessible-items");
       },
     },
+    ...(props.extraItems ?? []),
     {
       id: "open-settings",
       title: t("settings.tab_general"),
@@ -233,7 +315,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         props.onOpenSettings("/settings/updates");
       },
     },
-  ], [accessibleTargetCount, props]);
+  ], [accessibleTargetCount, canMoveCurrentSessionToGroup, props, sessionGroupCount]);
 
   const sessionItems = useMemo<PaletteItem[]>(
     () =>
@@ -283,6 +365,52 @@ export function CommandPalette(props: CommandPaletteProps) {
     ];
   }, [props]);
 
+  const agentItems = useMemo<PaletteItem[]>(() => {
+    const selectAgent = (name: string | null) => {
+      props.onSelectAgent?.(name);
+      props.onClose();
+    };
+    return [
+      {
+        id: "agent:default",
+        title: t("session.default_agent"),
+        detail: t("session.cmd_agent_default_detail"),
+        meta: props.selectedAgent == null ? t("session.cmd_agent_active") : undefined,
+        icon: props.selectedAgent == null
+          ? <Check className="size-4 text-primary" />
+          : <Zap className="size-4 text-muted-foreground" />,
+        action: () => selectAgent(null),
+      },
+      ...agents.map((agent) => ({
+        id: `agent:${agent.name}`,
+        title: agent.name.charAt(0).toUpperCase() + agent.name.slice(1),
+        detail: agent.description,
+        meta: props.selectedAgent === agent.name ? t("session.cmd_agent_active") : undefined,
+        icon: props.selectedAgent === agent.name
+          ? <Check className="size-4 text-primary" />
+          : <Zap className="size-4 text-muted-foreground" />,
+        searchText: `agent ${agent.name} ${agent.description ?? ""}`.toLowerCase(),
+        action: () => selectAgent(agent.name),
+      })),
+    ];
+  }, [agents, props]);
+
+  const groupItems = useMemo<PaletteItem[]>(() => (
+    (props.sessionGroups ?? []).map((group) => ({
+      id: `group:${group.id}`,
+      title: group.label,
+      meta: props.currentSessionGroupId === group.id ? "Current" : undefined,
+      icon: props.currentSessionGroupId === group.id
+        ? <Check className="size-4 text-primary" />
+        : <FolderInput className="size-4 text-muted-foreground" />,
+      searchText: `group ${group.label}`.toLowerCase(),
+      action: () => {
+        props.onClose();
+        props.onMoveCurrentSessionToGroup?.(group.id);
+      },
+    }))
+  ), [props]);
+
   const handleEscape = (event: ReactKeyboardEvent<HTMLElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -312,7 +440,15 @@ export function CommandPalette(props: CommandPaletteProps) {
     }
   };
 
-  const items = mode === "sessions" ? sessionItems : mode === "accessible-items" ? accessibleItems : rootItems;
+  const items = mode === "sessions"
+    ? sessionItems
+    : mode === "accessible-items"
+      ? accessibleItems
+      : mode === "agents"
+        ? agentItems
+        : mode === "groups"
+          ? groupItems
+          : rootItems;
 
   return (
     <CommandDialog open={props.open} onOpenChange={handleOpenChange}>
@@ -322,7 +458,11 @@ export function CommandPalette(props: CommandPaletteProps) {
             ? t("session.palette_title_sessions")
             : mode === "accessible-items"
               ? "Accessible items"
-              : t("session.palette_title_actions")
+              : mode === "agents"
+                ? t("session.cmd_agents_title")
+                : mode === "groups"
+                  ? "Move to Group"
+                  : t("session.palette_title_actions")
           }
         </CommandDialogTitle>
         <Command key={mode} items={items}>
@@ -340,13 +480,17 @@ export function CommandPalette(props: CommandPaletteProps) {
                   ? t("session.palette_placeholder_sessions")
                   : mode === "accessible-items"
                     ? "Search servers and artifacts..."
-                    : t("session.palette_placeholder_actions")
+                    : mode === "agents"
+                      ? t("session.palette_placeholder_agents")
+                      : mode === "groups"
+                        ? "Search groups..."
+                        : t("session.palette_placeholder_actions")
               }
               onKeyDown={handleBackspace}
             />
           </CommandHeader>
           <CommandPanel>
-            <CommandEmpty>{mode === "accessible-items" ? "No accessible items found for this session." : t("session.palette_no_matches")}</CommandEmpty>
+            <CommandEmpty>{mode === "accessible-items" ? "No accessible items found for this session." : mode === "groups" ? "No groups found for this workspace." : t("session.palette_no_matches")}</CommandEmpty>
             <CommandList>
               {(item: PaletteItem) => (
                 <CommandItem
